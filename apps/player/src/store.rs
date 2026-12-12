@@ -1,5 +1,6 @@
 //! What the Player remembers: `%LOCALAPPDATA%\CrowShell\player\player.ini`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::equalizer::Gains;
@@ -175,9 +176,86 @@ impl Positions {
     }
 }
 
+/// How often each song was heard, and when last (seconds since 1970): `plays`. A song is
+/// heard when half of it was, or four minutes, as players have counted since Windows Media
+/// Player.
+#[derive(Default)]
+pub struct Plays {
+    all: HashMap<PathBuf, (u32, u64)>,
+}
+
+impl Plays {
+    pub fn parse(text: &str) -> Self {
+        let line = |l: &str| {
+            let mut p = l.splitn(3, '\t');
+            let (n, last, path) = (p.next()?, p.next()?, p.next()?);
+            Some((PathBuf::from(path), (n.parse().ok()?, last.parse().ok()?)))
+        };
+        Self {
+            all: text.lines().filter_map(line).collect(),
+        }
+    }
+
+    fn to_text(&self) -> String {
+        let mut all: Vec<_> = self.all.iter().collect();
+        all.sort();
+        let line =
+            |(p, (n, last)): (&PathBuf, &(u32, u64))| format!("{n}\t{last}\t{}\n", p.display());
+        all.into_iter().map(line).collect()
+    }
+
+    pub fn load() -> Self {
+        library::home()
+            .and_then(|h| std::fs::read_to_string(h.join("plays")).ok())
+            .map(|t| Self::parse(&t))
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        // Tests count, too, but not among the user's.
+        let Some(h) = library::home().filter(|_| !cfg!(test)) else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&h);
+        let text = self.to_text();
+        if let Err(e) = crow_win32::saving::over_with(&h.join("plays"), text.as_bytes()) {
+            eprintln!("plays not kept: {e}");
+        }
+    }
+
+    /// How often, and when last; (0, 0) for never.
+    pub fn of(&self, path: &Path) -> (u32, u64) {
+        self.all.get(path).copied().unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.all.is_empty()
+    }
+
+    /// It was heard (now: seconds since 1970). Kept by [`Plays::save`].
+    pub fn heard(&mut self, path: &Path, now: u64) {
+        let e = self.all.entry(path.to_path_buf()).or_default();
+        *e = (e.0.saturating_add(1), now);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_what_was_heard() {
+        let mut p = Plays::default();
+        let (a, b) = (Path::new(r"C:\a\b c.mp3"), Path::new(r"C:\tab\x.flac"));
+        p.heard(a, 100);
+        p.heard(a, 250);
+        p.heard(b, 200);
+        let q = Plays::parse(&p.to_text());
+        assert_eq!((q.of(a), q.of(b)), ((2, 250), (1, 200)));
+        assert_eq!(q.of(Path::new("none")), (0, 0));
+        assert!(Plays::parse("x\ty\tz\nnonsense\n").is_empty());
+    }
 
     #[test]
     fn remembers_where_a_film_was_left() {

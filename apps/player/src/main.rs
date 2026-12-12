@@ -6,12 +6,22 @@
 //!   gap, with an equalizer (`equalizer.rs`). Films by Media Foundation.
 //! - Visualizations (`visual.rs`): bars, alchemy, strings. Full screen: F11 or a double click.
 //! - Media keys and the dock's card of what is playing (`crow_win32::transport`).
+//! - Lyrics (Ctrl+L, or the button with three dots): the words in the song's file, as Windows
+//!   Media Player wrote them (`crow_win32::tags::lyrics`), in the panel at the right.
+//! - The song before, play or pause, and the next as buttons in the window's preview on the
+//!   taskbar, Explorer's or the dock's (`crow_win32::taskbarlist::ThumbBar`).
 //! - A small player: Ctrl+M.
+//! - Stars, as Windows Media Player gave them: in a song's menu, or clicked in its row where
+//!   songs have some. They are written into the file (`System.Rating`), where Windows and other
+//!   players see them; what plays is written to when it no longer does.
+//! - Lists the Player makes, as Windows Media Player's auto playlists: Recently added (when the
+//!   file came to this PC), Recently played and Most played (a song is heard at half of it, or
+//!   four minutes; `%LOCALAPPDATA%\CrowShell\player\plays`), Top rated (four and five stars).
 //!
 //! ```text
 //! crowshell-player [files or folders]   # plays them
 //! crowshell-player --snapshot out.png [albums|album|artists|songs|films|now|equalizer|queue|
-//!                                      details|subtitles|small]
+//!                                      drag|details|subtitles|small|most|lyrics]
 //! ```
 //!
 //! Space (or Ctrl+P) plays and pauses, Ctrl+S stops, Ctrl+Left (or Ctrl+B) and Ctrl+Right
@@ -55,9 +65,11 @@ use crow_theme::{ACCENT, AMBER, FAINT, FONT, FONT_DISPLAY, MUTED, TEXT};
 use crow_ui::app::field::Field;
 use crow_ui::app::{self, App, Button, Cx, Ev, Id, Kind, READY, Ui};
 use crow_ui::menu::Entry;
+use crow_win32::icon::Icon;
 use crow_win32::msg::*;
 use crow_win32::process::Only;
 use crow_win32::tags::{self, Tags};
+use crow_win32::taskbarlist::{self, Thumb, ThumbBar};
 use crow_win32::transport::{self, Press, Transport};
 use crow_win32::video::{self, Video};
 use crow_win32::{Hwnd, Placement, PxRect, Win, console, dpi, filesapp, power};
@@ -66,7 +78,7 @@ use covers::Covers;
 use engine::{Engine, Order};
 use equalizer::{BANDS, MOST, PRESETS};
 use library::Song;
-use store::{Positions, Repeat, Store};
+use store::{Plays, Positions, Repeat, Store};
 use subtitles::{Cue, Pane};
 use visual::{KINDS, Visual};
 
@@ -105,6 +117,10 @@ const QUEUE: u16 = 7;
 const BAND: u16 = 8;
 const PRESET: u16 = 9;
 const DETAIL: u16 = 11;
+/// A row's stars: `row * 5 + stars - 1`.
+const STARS: u16 = 12;
+/// A list the Player makes ([`AUTOS`]).
+const AUTO: u16 = 13;
 const VISUAL: Id = (10, 0);
 const BACK: Id = (20, 0);
 const SEARCH: Id = (21, 0);
@@ -145,6 +161,8 @@ const P_FOLDER: usize = 6;
 const P_OFF: usize = 7;
 const P_DELETE: usize = 8;
 const P_DETAILS: usize = 9;
+/// To 15: so many stars.
+const P_RATE: usize = 10;
 
 // The menu of everything else.
 const P_OPEN: usize = 20;
@@ -155,6 +173,7 @@ const P_LATER: usize = 24;
 const P_SLEEP_OFF: usize = 25;
 const P_SLEEP_SONG: usize = 26;
 const P_NO_SUBS: usize = 27;
+const P_LYRICS: usize = 28;
 const P_SLEEP: usize = 40;
 const P_SPEED: usize = 60;
 const P_SUBS: usize = 100;
@@ -174,6 +193,26 @@ const NAVS: [(char, &str); 5] = [
     ('\u{E8B2}', "Films"),
 ];
 
+/// Lists the Player makes, as Windows Media Player's auto playlists; each is shown when it has
+/// songs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Auto {
+    Added,
+    Played,
+    Most,
+    Rated,
+}
+
+const AUTOS: [(Auto, char, &str); 4] = [
+    (Auto::Added, '\u{E710}', "Recently added"),
+    (Auto::Played, '\u{E81C}', "Recently played"),
+    (Auto::Most, '\u{EB51}', "Most played"),
+    (Auto::Rated, '\u{E734}', "Top rated"),
+];
+
+/// Songs in such a list, at most.
+const AUTO_MOST: usize = 100;
+
 #[derive(Clone, PartialEq, Debug)]
 enum View {
     Now,
@@ -185,6 +224,7 @@ enum View {
     Films,
     /// One of the user's lists.
     List(usize),
+    Auto(Auto),
 }
 
 impl View {
@@ -195,7 +235,7 @@ impl View {
             View::Artists | View::Artist(_) => Some(2),
             View::Songs => Some(3),
             View::Films => Some(4),
-            View::List(_) => None,
+            View::List(_) | View::Auto(_) => None,
         }
     }
 }
@@ -207,6 +247,7 @@ enum Column {
     Artist,
     Album,
     Time,
+    Rating,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -215,6 +256,7 @@ enum Panel {
     Queue,
     Equalizer,
     Details,
+    Lyrics,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -223,6 +265,8 @@ enum Drag {
     Volume,
     Band(usize),
     Scroll,
+    /// A song of the queue, by its place in the order, to where the mouse is.
+    Queue(usize, f32),
 }
 
 struct Album {
@@ -291,8 +335,12 @@ enum News {
     ),
     /// What a file says about itself was changed.
     Changed(PathBuf, Result<(), String>),
+    /// A file was given stars, or not.
+    Rated(PathBuf, u32, Result<(), String>),
     /// The picture of what is playing, for the rest of Windows.
     Art(PathBuf, Vec<u8>),
+    /// The words of a song, if it has them.
+    Lyrics(PathBuf, Option<String>),
 }
 
 /// Songs read to be played, or (`true`) added to what plays.
@@ -378,6 +426,104 @@ struct Player {
     details: Option<Details>,
     /// The song whose details were changed.
     follow: Option<PathBuf>,
+    /// Stars given in this window, before the library knows them.
+    rated: HashMap<PathBuf, u32>,
+    /// Stars not yet in their files: what is playing can't be written to.
+    unrated: Vec<Unwritten>,
+    /// Files being written to on threads, which are not left half written.
+    writing: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// How often songs were heard, and whether what plays was, yet.
+    plays: Plays,
+    counted: bool,
+    /// Buttons in the window's preview on the taskbar.
+    thumbs: Option<Thumbs>,
+    /// Where the queue's rows were drawn: the top, the place in the order of the first, and
+    /// how many.
+    queue_rows: (f32, usize, usize),
+    /// The words of the song they were read for (`None` while they are read), and how far
+    /// they are scrolled.
+    lyrics: Option<(PathBuf, Option<String>)>,
+    lyrics_scroll: f32,
+}
+
+/// The song before, play or pause, and the next, in the window's preview on the taskbar, as
+/// Windows Media Player had them.
+struct Thumbs {
+    bar: ThumbBar,
+    /// Before, play, pause, next.
+    icons: [Icon; 4],
+}
+
+const THUMB_PREV: u32 = 1;
+const THUMB_PLAY: u32 = 2;
+const THUMB_NEXT: u32 = 3;
+
+/// The pictures of those buttons: white signs with a shadow, which are seen on dark previews
+/// and light ones.
+fn thumb_icons(r: &Renderer, dpi: u32) -> Option<[Icon; 4]> {
+    let px = dpi::to_px(16.0, dpi).clamp(16, 64) as u32;
+    let one = |g| {
+        let p = thumb_picture(r, g, px)?;
+        Icon::from_pixels(p.width, p.height, &p.data)
+    };
+    Some([
+        one('\u{F8AC}')?,
+        one('\u{F5B0}')?,
+        one('\u{F8AE}')?,
+        one('\u{F8AD}')?,
+    ])
+}
+
+fn thumb_picture(r: &Renderer, glyph: char, px: u32) -> Option<crow_render::Pixels> {
+    let size = px as f32;
+    let style = r
+        .text_style(
+            crow_theme::FONT_ICONS,
+            size * 0.75,
+            WEIGHT_NORMAL,
+            Align::Center,
+        )
+        .ok()?;
+    let mut raster = r.raster(px, px).ok()?;
+    let area = raster.area();
+    let mut b = [0u16; 2];
+    let g = glyph.encode_utf16(&mut b);
+    raster.draw(area, |c| {
+        let shade = Rect::new(0.0, size / 16.0, size, size);
+        c.text(g, &style, shade, Color::rgba(0, 0, 0, 0.55));
+        c.text(g, &style, Rect::new(0.0, 0.0, size, size), white(1.0));
+    });
+    Some(raster.read(area))
+}
+
+/// Stars to write into a file, and those being written.
+struct Unwritten {
+    path: PathBuf,
+    rating: u32,
+    writing: Option<u32>,
+}
+
+/// One file is being written to, until this goes.
+struct Writing(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Writing {
+    fn new(n: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(n.clone())
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The stars of a rating, as text: "★★★☆☆".
+fn star_text(stars: u32) -> String {
+    (1..=5)
+        .map(|n| if n <= stars { '\u{2605}' } else { '\u{2606}' })
+        .collect()
 }
 
 fn minutes(s: f64) -> String {
@@ -463,6 +609,15 @@ impl Player {
             played: None,
             details: None,
             follow: None,
+            rated: HashMap::new(),
+            unrated: Vec::new(),
+            writing: Default::default(),
+            plays: Plays::load(),
+            counted: false,
+            thumbs: None,
+            queue_rows: (0.0, 0, 0),
+            lyrics: None,
+            lyrics_scroll: 0.0,
         })
     }
 
@@ -590,6 +745,7 @@ impl Player {
                 };
                 files.map(song).collect()
             }),
+            View::Auto(a) => Some(self.auto(*a)),
             View::Songs => {
                 let mut v: Vec<Rc<Song>> =
                     self.songs.iter().filter(|s| !s.film()).cloned().collect();
@@ -611,11 +767,13 @@ impl Player {
         if let Some((c, down)) = self.sort {
             // What is compared, made once for each song.
             let text = |s: &Song| match c {
-                Column::Title => (s.title.to_lowercase(), String::new()),
+                Column::Title | Column::Rating => (s.title.to_lowercase(), String::new()),
                 Column::Artist => (s.by().to_lowercase(), s.album.to_lowercase()),
                 Column::Album => (s.album.to_lowercase(), String::new()),
                 Column::Number | Column::Time => Default::default(),
             };
+            let rated = &self.rated;
+            let stars = |s: &Song| library::stars(rated.get(&s.path).copied().unwrap_or(s.rating));
             let mut keyed: Vec<_> = rows.into_iter().map(|s| (text(&s), s)).collect();
             keyed.sort_by(|(ta, a), (tb, b)| {
                 let o = match c {
@@ -623,6 +781,8 @@ impl Player {
                     Column::Title | Column::Artist => ta.cmp(tb),
                     Column::Album => ta.cmp(tb).then_with(|| library::in_album(a, b)),
                     Column::Time => a.seconds.total_cmp(&b.seconds),
+                    // The best first, then by name.
+                    Column::Rating => stars(b).cmp(&stars(a)).then_with(|| ta.cmp(tb)),
                 };
                 if down { o.reverse() } else { o }
             });
@@ -630,6 +790,66 @@ impl Player {
         }
         self.rows = rows;
         self.selected = None;
+    }
+
+    /// The songs of a list the Player makes, the first first.
+    fn auto(&self, a: Auto) -> Vec<Rc<Song>> {
+        let music = self.songs.iter().filter(|s| !s.film());
+        let mut v: Vec<(u64, u64, &Rc<Song>)> = match a {
+            Auto::Added => music
+                .filter(|s| s.added > 0)
+                .map(|s| (s.added, 0, s))
+                .collect(),
+            Auto::Played | Auto::Most => music
+                .filter_map(|s| {
+                    let (n, last) = self.plays.of(&s.path);
+                    match a {
+                        _ if n == 0 => None,
+                        Auto::Most => Some((u64::from(n), last, s)),
+                        _ => Some((last, 0, s)),
+                    }
+                })
+                .collect(),
+            // Four and five stars, as Windows Media Player's list had them.
+            Auto::Rated => music
+                .filter_map(|s| {
+                    let n = library::stars(self.rating(s));
+                    (n >= 4).then_some((u64::from(n), 0, s))
+                })
+                .collect(),
+        };
+        // Of the same, the library's order.
+        v.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+        let most = if a == Auto::Rated {
+            usize::MAX
+        } else {
+            AUTO_MOST
+        };
+        v.into_iter().take(most).map(|t| t.2.clone()).collect()
+    }
+
+    /// Whether such a list has songs, to be shown.
+    fn has_auto(&self, a: Auto) -> bool {
+        let mut music = self.songs.iter().filter(|s| !s.film());
+        match a {
+            Auto::Added => music.any(|s| s.added > 0),
+            Auto::Played | Auto::Most => music.any(|s| self.plays.of(&s.path).0 > 0),
+            Auto::Rated => music.any(|s| library::stars(self.rating(s)) >= 4),
+        }
+    }
+
+    /// A song was heard: half of it, or four minutes.
+    fn count_play(&mut self) {
+        let Some(s) = self.running.clone().filter(|_| !self.counted && !self.demo) else {
+            return;
+        };
+        let (at, long) = self.time();
+        if heard(at, long) {
+            self.counted = true;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            self.plays.heard(&s.path, now.map_or(0, |d| d.as_secs()));
+            self.plays.save();
+        }
     }
 
     /// The library by its files, to find many of them in it.
@@ -802,6 +1022,7 @@ impl Player {
         let Some(song) = self.now() else { return };
         self.remember();
         self.running = Some(song.clone());
+        self.counted = false;
         self.note = None;
         let left = match song.film() || song.seconds >= LONG {
             true => self.positions.of(&song.path),
@@ -829,6 +1050,9 @@ impl Player {
             w.set_title(&format!("{} \u{2013} Player", song.title));
         }
         power::keep_display_on(song.film());
+        self.write_ratings(cx);
+        self.show_thumbs(true);
+        self.read_lyrics(cx);
     }
 
     fn film(&mut self, song: &Song) -> crow_win32::Result<()> {
@@ -967,6 +1191,7 @@ impl Player {
         self.remember();
         self.tick_subtitles(cx);
         self.set_state(transport::State::Paused);
+        self.show_thumbs(false);
         power::keep_display_on(false);
     }
 
@@ -981,6 +1206,7 @@ impl Player {
         cx.timer(T_TICK, 500);
         self.tick_subtitles(cx);
         self.set_state(transport::State::Playing);
+        self.show_thumbs(true);
     }
 
     fn stop(&mut self, cx: &Cx<'_>) {
@@ -994,10 +1220,12 @@ impl Player {
         self.at = None;
         cx.stop(T_TICK);
         self.set_state(transport::State::Stopped);
+        self.show_thumbs(false);
         power::keep_display_on(false);
         if let Some(w) = self.win {
             w.set_title("Player");
         }
+        self.write_ratings(cx);
     }
 
     /// To the next one; `by_itself`: the last one ended.
@@ -1294,6 +1522,8 @@ impl Player {
             sleep.push(item(P_SLEEP_OFF, '\u{E711}', "Off"));
         }
         list.push(sub('\u{E708}', "Sleep timer", sleep));
+        let lyrics = self.panel == Panel::Lyrics;
+        list.push(choice(P_LYRICS, "Lyrics\tCtrl+L".into(), lyrics));
         if let Some(film) = &self.video {
             let s = &self.subs;
             let mut subs = vec![choice(P_NO_SUBS, "None".into(), s.chosen.is_none())];
@@ -1353,6 +1583,10 @@ impl Player {
                 self.tick_subtitles(cx);
             }
             P_SLEEP_OFF => self.set_sleep(None, cx),
+            P_LYRICS => {
+                self.show_panel(Panel::Lyrics);
+                self.read_lyrics(cx);
+            }
             P_SLEEP_SONG => {
                 self.set_sleep(None, cx);
                 self.stop_after = true;
@@ -1383,6 +1617,147 @@ impl Player {
             _ => return false,
         }
         true
+    }
+
+    /// A song's stars: those given here, or its file's.
+    fn rating(&self, s: &Song) -> u32 {
+        self.rated.get(&s.path).copied().unwrap_or(s.rating)
+    }
+
+    /// Gives a song stars (0 takes them away) in its file, as Windows Media Player did, where
+    /// Windows and other programs see them too. What plays is written to when it is done.
+    fn rate(&mut self, song: &Song, stars: u32, cx: &Cx<'_>) {
+        let rating = library::rating(stars);
+        self.rated.insert(song.path.clone(), rating);
+        if self.demo {
+            return;
+        }
+        match self.unrated.iter_mut().find(|u| u.path == song.path) {
+            Some(u) => u.rating = rating,
+            None => self.unrated.push(Unwritten {
+                path: song.path.clone(),
+                rating,
+                writing: None,
+            }),
+        }
+        self.write_ratings(cx);
+    }
+
+    /// The files songs are read from now: what plays, and what comes next, made ready.
+    fn open_files(&self) -> Vec<&Path> {
+        let next = self
+            .following()
+            .and_then(|n| self.queue.get(*self.order.get(n)?));
+        let playing = self.running.as_ref().filter(|_| self.at.is_some());
+        playing
+            .into_iter()
+            .chain(next)
+            .map(|s| s.path.as_path())
+            .collect()
+    }
+
+    /// Writes the stars that can be written now, on threads.
+    fn write_ratings(&mut self, cx: &Cx<'_>) {
+        let open: Vec<PathBuf> = self
+            .open_files()
+            .into_iter()
+            .map(Path::to_path_buf)
+            .collect();
+        for u in &mut self.unrated {
+            if u.writing.is_some() || open.contains(&u.path) {
+                continue;
+            }
+            u.writing = Some(u.rating);
+            let (path, rating) = (u.path.clone(), u.rating);
+            let busy = Writing::new(&self.writing);
+            cx.work(&self.news.0, move || {
+                let _busy = busy;
+                let r = rate_file(&path, rating);
+                Some(News::Rated(path, rating, r))
+            });
+        }
+    }
+
+    fn was_rated(&mut self, path: PathBuf, rating: u32, r: Result<(), String>, cx: &Cx<'_>) {
+        let Some(i) = self.unrated.iter().position(|u| u.path == path) else {
+            return;
+        };
+        self.unrated[i].writing = None;
+        match r {
+            // What the library knows stays: `rated` says better.
+            Ok(()) if self.unrated[i].rating == rating => drop(self.unrated.remove(i)),
+            // Changed again meanwhile.
+            Ok(()) => {}
+            // It began to play meanwhile.
+            Err(_) if self.open_files().contains(&path.as_path()) => {}
+            Err(e) => {
+                self.unrated.remove(i);
+                self.rated.remove(&path);
+                self.note = Some(format!("Not rated: {e}"));
+            }
+        }
+        self.write_ratings(cx);
+    }
+
+    /// The window has a button on the taskbar now: it gets its buttons in the preview, again
+    /// if the taskbar was made again.
+    fn button_created(&mut self, cx: &Cx<'_>) {
+        let Some(win) = self.win else { return };
+        let Some(icons) = thumb_icons(cx.r, win.dpi()) else {
+            return;
+        };
+        match ThumbBar::new(win) {
+            Ok(bar) => self.thumbs = Some(Thumbs { bar, icons }),
+            Err(e) => eprintln!("preview buttons: {e}"),
+        }
+        self.show_thumbs(self.playing());
+    }
+
+    /// Play or pause, in the preview, as it is now.
+    fn show_thumbs(&mut self, playing: bool) {
+        let some = !self.queue.is_empty();
+        let Some(Thumbs { bar, icons }) = &mut self.thumbs else {
+            return;
+        };
+        let [before, play, pause, next] = &*icons;
+        let (icon, tip) = match playing {
+            true => (pause, "Pause"),
+            false => (play, "Play"),
+        };
+        let thumb = |id, icon, tip, enabled| Thumb {
+            id,
+            icon,
+            tip,
+            enabled,
+        };
+        let all = [
+            thumb(THUMB_PREV, before, "Previous", some),
+            thumb(THUMB_PLAY, icon, tip, true),
+            thumb(THUMB_NEXT, next, "Next", some),
+        ];
+        if let Err(e) = bar.show(&all) {
+            eprintln!("preview buttons: {e}");
+        }
+    }
+
+    /// The window goes: stars not written yet are written now, and what is being written is
+    /// waited for, a while, so that no file is left half written.
+    fn write_all(&mut self) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while self.writing.load(std::sync::atomic::Ordering::SeqCst) > 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        while let Ok(n) = self.news.1.try_recv() {
+            if let News::Rated(path, rating, Ok(())) = n {
+                self.unrated
+                    .retain(|u| !(u.path == path && u.rating == rating));
+            }
+        }
+        for u in std::mem::take(&mut self.unrated) {
+            if let Err(e) = rate_file(&u.path, u.rating) {
+                eprintln!("not rated: {}: {e}", u.path.display());
+            }
+        }
     }
 
     fn edit_details(&mut self, song: Rc<Song>) {
@@ -1424,6 +1799,7 @@ impl Player {
             disc: s.disc,
             year: s.year,
             seconds: s.seconds,
+            rating: s.rating,
         };
         let text = |i: usize| d.fields[i].text.trim().to_string();
         let new = Tags {
@@ -1441,7 +1817,9 @@ impl Player {
         }
         d.busy = true;
         let path = s.path.clone();
+        let busy = Writing::new(&self.writing);
         cx.work(&self.news.0, move || {
+            let _busy = busy;
             let r = tags::write(&path, &old, &new);
             let r = r.map_err(|e| e.message().trim().to_string());
             Some(News::Changed(path, r))
@@ -1630,6 +2008,24 @@ impl Player {
             list.push(item(P_ARTIST, '\u{E77B}', "Artist"));
             list.push(item(P_DETAILS, '\u{E70F}', "Edit details"));
         }
+        let has = library::stars(self.rating(&song));
+        let stars = (0..=5).rev().map(|n| Entry::Rich {
+            id: P_RATE + n as usize,
+            glyph: ' ',
+            picture: None,
+            label: match n {
+                0 => "No rating".into(),
+                n => star_text(n),
+            },
+            checked: n == has,
+            enabled: true,
+        });
+        list.push(Entry::Sub {
+            glyph: '\u{E734}',
+            picture: None,
+            label: "Rate".into(),
+            entries: stars.collect(),
+        });
         list.push(item(P_FOLDER, '\u{E838}', "Show in folder"));
         self.target = Some(match queued {
             Some(i) => Target::Queued(i),
@@ -1690,6 +2086,9 @@ impl Player {
             }
             (P_FOLDER, _) => self.reveal(&song),
             (P_DETAILS, _) => self.edit_details(song),
+            (n, _) if (P_RATE..=P_RATE + 5).contains(&n) => {
+                self.rate(&song, (n - P_RATE) as u32, cx);
+            }
             _ => {}
         }
     }
@@ -1702,6 +2101,32 @@ impl Player {
         self.queue.push(song);
         let place = if next { at + 1 } else { self.order.len() };
         self.order.insert(place, self.queue.len() - 1);
+        self.after();
+    }
+
+    /// The place in the order of the queue's row at a height.
+    fn queue_place(&self, y: f32) -> Option<usize> {
+        let (top, from, shown) = self.queue_rows;
+        let n = ((y - top) / 46.0)
+            .floor()
+            .clamp(0.0, shown.saturating_sub(1) as f32);
+        let place = from + n as usize;
+        (shown > 0).then_some(place.min(self.order.len().checked_sub(1)?))
+    }
+
+    /// Moves a song of the queue to another place in the order, as it was dragged.
+    fn move_in_queue(&mut self, from: usize, to: usize) {
+        if from == to || from >= self.order.len() || to >= self.order.len() {
+            return;
+        }
+        let i = self.order.remove(from);
+        self.order.insert(to, i);
+        self.at = self.at.map(|at| match at {
+            at if at == from => to,
+            at if from < at && to >= at => at - 1,
+            at if from > at && to <= at => at + 1,
+            at => at,
+        });
         self.after();
     }
 
@@ -1766,6 +2191,7 @@ impl Player {
                 self.go(v);
             }
             (LIST, i) => self.go(View::List(i)),
+            (AUTO, i) => self.go(View::Auto(AUTOS[i.min(AUTOS.len() - 1)].0)),
             (HEAD, i) => {
                 let c = [
                     Column::Number,
@@ -1773,7 +2199,8 @@ impl Player {
                     Column::Artist,
                     Column::Album,
                     Column::Time,
-                ][i.min(4)];
+                    Column::Rating,
+                ][i.min(5)];
                 self.sort = match self.sort {
                     Some((old, false)) if old == c => Some((c, true)),
                     Some((old, true)) if old == c => None,
@@ -1875,6 +2302,30 @@ impl Player {
         self.details = None;
     }
 
+    /// Reads on a thread the words of what plays, while they are shown.
+    fn read_lyrics(&mut self, cx: &Cx<'_>) {
+        if self.panel != Panel::Lyrics {
+            return;
+        }
+        let Some(song) = self.now() else {
+            self.lyrics = None;
+            return;
+        };
+        if self.lyrics.as_ref().is_some_and(|l| l.0 == song.path) {
+            return;
+        }
+        self.lyrics = Some((song.path.clone(), None));
+        self.lyrics_scroll = 0.0;
+        if self.demo {
+            return;
+        }
+        let path = song.path.clone();
+        cx.work(&self.news.0, move || {
+            let words = tags::lyrics(&path);
+            Some(News::Lyrics(path, words))
+        });
+    }
+
     /// A slider is dragged to a place.
     fn dragged(&mut self, x: f32, y: f32) {
         let part = |r: Rect| ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
@@ -1894,6 +2345,7 @@ impl Player {
                 let k = ((y - r.y) / r.h.max(1.0)).clamp(0.0, 1.0);
                 self.scroll = k * (self.tall - r.h).max(0.0);
             }
+            Some(Drag::Queue(p, _)) => self.drag = Some(Drag::Queue(p, y)),
             None => {}
         }
     }
@@ -1938,9 +2390,35 @@ impl Player {
                     self.play_all(self.rows.clone(), i, cx);
                 }
             }
+            (Button::Left, Some((STARS, k))) => {
+                let row = k / 5;
+                self.selected = Some(row);
+                if let Some(s) = self.rows.get(row).cloned() {
+                    // The stars it has, clicked again, are taken away.
+                    let n = k as u32 % 5 + 1;
+                    let n = if library::stars(self.rating(&s)) == n {
+                        0
+                    } else {
+                        n
+                    };
+                    self.rate(&s, n, cx);
+                }
+            }
+            (Button::Right, Some((STARS, k))) => {
+                self.selected = Some(k / 5);
+                if let Some(s) = self.rows.get(k / 5).cloned() {
+                    self.song_menu(s, None, cx);
+                }
+            }
             (Button::Left, Some((QUEUE, i))) if n == 2 => {
                 self.at = self.order.iter().position(|o| *o == i);
                 self.begin(cx);
+            }
+            // Dragged to another place, as in Windows Media Player's list.
+            (Button::Left, Some((QUEUE, i))) => {
+                if let Some(p) = self.order.iter().position(|o| *o == i) {
+                    self.drag = Some(Drag::Queue(p, y));
+                }
             }
             (Button::Right, Some((ROW, i))) => {
                 self.selected = Some(i);
@@ -2037,6 +2515,10 @@ impl Player {
             _ if letter(b'M') => self.set_small(cx),
             _ if letter(b'E') => self.show_panel(Panel::Equalizer),
             _ if letter(b'Q') => self.show_panel(Panel::Queue),
+            _ if letter(b'L') => {
+                self.show_panel(Panel::Lyrics);
+                self.read_lyrics(cx);
+            }
             _ if letter(b'H') => self.clicked(SHUFFLE, cx),
             _ if letter(b'T') => self.clicked(REPEAT, cx),
             F11 => self.set_full(self.full.is_none(), cx),
@@ -2109,6 +2591,31 @@ impl Player {
     }
 }
 
+/// Whether a song was heard, being at `at` of `long` seconds: half of it, or four minutes.
+fn heard(at: f64, long: f64) -> bool {
+    long > 0.0 && at >= (long / 2.0).min(240.0)
+}
+
+/// Writes stars into a file: a few times, as one that was played just now may be let go of
+/// a moment later. Worker threads with COM only, or the end.
+fn rate_file(path: &Path, rating: u32) -> Result<(), String> {
+    let mut tries = 0;
+    loop {
+        match tags::rate(path, rating) {
+            Ok(()) => return Ok(()),
+            Err(_) if tries < 4 => tries += 1,
+            Err(e) => return Err(e.message().trim().to_string()),
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Words in lines as Windows draws them: each line ends in one `\n`.
+fn utf16_of_lines(words: &str) -> Vec<u16> {
+    let words = words.trim().replace("\r\n", "\n").replace('\r', "\n");
+    words.encode_utf16().collect()
+}
+
 /// What others are told of a song.
 fn to_show(song: &Song, cover: Option<Vec<u8>>) -> transport::Song {
     transport::Song {
@@ -2161,10 +2668,22 @@ impl Player {
             line(ui, y, *glyph, label, (NAV, i), on == Some(i));
         }
         let top = TITLE_H + 6.0 + NAVS.len() as f32 * 38.0 + 10.0;
-        if !self.lists.is_empty() {
+        let autos: Vec<usize> = (0..AUTOS.len())
+            .filter(|i| self.has_auto(AUTOS[*i].0))
+            .collect();
+        if !self.lists.is_empty() || !autos.is_empty() {
             let r = Rect::new(20.0, top, SIDE_W - 30.0, 26.0);
             ui.text("Playlists", &st.small, r, FAINT);
         }
+        for (n, i) in autos.iter().enumerate() {
+            let y = top + 28.0 + n as f32 * 36.0;
+            if y + 34.0 > h - BAR_H {
+                break;
+            }
+            let (a, glyph, name) = AUTOS[*i];
+            line(ui, y, glyph, name, (AUTO, *i), self.view == View::Auto(a));
+        }
+        let top = top + autos.len() as f32 * 36.0;
         for (i, f) in self.lists.iter().enumerate() {
             let y = top + 28.0 + i as f32 * 36.0;
             if y + 34.0 > h - BAR_H {
@@ -2182,7 +2701,10 @@ impl Player {
         let w = area.w - 20.0;
         let num = 46.0;
         let time = 64.0;
-        let rest = w - num - time;
+        // The stars, where some songs have them.
+        let rated = self.rows.iter().any(|s| self.rating(s) > 0);
+        let stars = if rated && w > 480.0 { 92.0 } else { 0.0 };
+        let rest = w - num - time - stars;
         let parts = match album {
             true => [0.62, 0.38, 0.0],
             // Films are of no album.
@@ -2192,7 +2714,8 @@ impl Player {
         let x1 = area.x + num;
         let x2 = x1 + rest * parts[0];
         let x3 = x2 + rest * parts[1];
-        let x4 = area.x + num + rest;
+        let x5 = area.x + num + rest;
+        let x4 = x5 + stars;
         let by = match self.view {
             View::Films => "Folder",
             _ => "Artist",
@@ -2203,6 +2726,7 @@ impl Player {
             (Column::Artist, by, x2, rest * parts[1]),
             (Column::Album, "Album", x3, rest * parts[2]),
             (Column::Time, "Time", x4, time),
+            (Column::Rating, "Rating", x5, stars),
         ];
         for (i, (c, label, x, w)) in heads.into_iter().enumerate() {
             if w < 1.0 {
@@ -2270,8 +2794,37 @@ impl Player {
             if s.seconds > 0.0 {
                 ui.text(&minutes(s.seconds), &st.body, cell(x4, time), MUTED);
             }
+            if stars > 0.0 {
+                self.draw_stars(ui, i, s, Rect::new(x5, y, stars, r.h), playing);
+            }
         }
         32.0 + self.rows.len() as f32 * ROW_H
+    }
+
+    /// A row's stars, to be clicked as in Windows Media Player. Those it has not are shown
+    /// where the row is pointed at or chosen.
+    fn draw_stars(&self, ui: &mut Ui<'_, '_>, row: usize, s: &Song, r: Rect, playing: bool) {
+        let st = ui.st;
+        let id = |n: u32| (STARS, row * 5 + n as usize - 1);
+        // Pointed at: as many as it would get.
+        let over = (1..=5).rev().find(|n| ui.hot(id(*n)));
+        let has = library::stars(self.rating(s));
+        let seen = over.is_some() || ui.hot((ROW, row)) || self.selected == Some(row);
+        for n in 1..=5 {
+            let at = Rect::new(r.x + (n - 1) as f32 * 16.0, r.y, 16.0, r.h);
+            let full = n <= over.unwrap_or(has);
+            let color = match (full, over.is_some()) {
+                (true, true) => TEXT,
+                (true, false) if playing => ACCENT,
+                (true, false) => MUTED,
+                (false, _) => white(0.24),
+            };
+            if full || seen {
+                let glyph = if full { '\u{E735}' } else { '\u{E734}' };
+                ui.glyph(glyph, &st.glyph_small, at, color);
+            }
+            ui.hit(at, id(n));
+        }
     }
 
     /// Cards with a picture, for albums and artists. Returns how high they are.
@@ -2392,6 +2945,10 @@ impl Player {
                 }
                 None => return 0.0,
             },
+            View::Auto(a) => {
+                let name = AUTOS.iter().find(|n| n.0 == *a).map_or("", |n| n.2);
+                (name.into(), "Auto playlist".into(), false)
+            }
             View::Songs => ("Songs".into(), String::new(), false),
             _ => ("Films".into(), String::new(), false),
         };
@@ -2529,6 +3086,12 @@ impl Player {
         let at = self.at.unwrap_or(0);
         let last = self.order.len().saturating_sub(shown);
         let from = at.saturating_sub(1).min(last);
+        self.queue_rows = (area.y, from, shown.min(self.order.len() - from));
+        // Where what is dragged would go.
+        let moving = match self.drag {
+            Some(Drag::Queue(p, y)) => self.queue_place(y).map(|to| (p, to)),
+            _ => None,
+        };
         for (n, place) in (from..self.order.len()).take(shown).enumerate() {
             let i = self.order[place];
             let Some(s) = self.queue.get(i).cloned() else {
@@ -2537,6 +3100,20 @@ impl Player {
             let row = Rect::new(area.x, area.y + n as f32 * 46.0, area.w, 44.0);
             let on = self.at == Some(place);
             ui.plate(row, 8.0, (QUEUE, i), Kind::Flat(on));
+            match moving {
+                Some((p, _)) if p == place => ui.c.fill_round_rect(row, 8.0, SELECTED),
+                Some((p, to)) if to == place && p != to => {
+                    // Above it, or below it when it goes down.
+                    let y = if to < p {
+                        row.y - 1.5
+                    } else {
+                        row.bottom() + 0.5
+                    };
+                    let line = Rect::new(row.x + 4.0, y, row.w - 8.0, 2.0);
+                    ui.c.fill_round_rect(line, 1.0, ACCENT);
+                }
+                _ => {}
+            }
             let pic = Rect::new(row.x + 5.0, row.y + 5.0, 34.0, 34.0);
             self.covers.draw(ui, &s.path, named(&s), pic, 6.0);
             let x = pic.right() + 10.0;
@@ -2555,6 +3132,45 @@ impl Player {
                 MUTED,
             );
         }
+    }
+
+    /// The words of what plays, as Windows Media Player showed them.
+    fn draw_lyrics(&mut self, ui: &mut Ui<'_, '_>, r: Rect) {
+        let st = ui.st;
+        let t = Rect::new(r.x + 16.0, r.y + 4.0, 200.0, 34.0);
+        ui.text("Lyrics", &st.heading, t, TEXT);
+        let (x, w) = (r.x + 16.0, r.w - 32.0);
+        let say = |ui: &mut Ui<'_, '_>, text: &str| {
+            let t = Rect::new(r.x, r.y + 74.0, r.w, 24.0);
+            ui.text(text, &st.body_c, t, FAINT);
+        };
+        let Some(song) = self.now() else {
+            return say(ui, "Nothing is playing");
+        };
+        ui.text(
+            &song.title,
+            &st.strong,
+            Rect::new(x, r.y + 40.0, w, 20.0),
+            TEXT,
+        );
+        let by = if song.film() { "Film" } else { song.by() };
+        ui.text(by, &st.small, Rect::new(x, r.y + 59.0, w, 18.0), MUTED);
+        let words = match &self.lyrics {
+            Some((p, Some(words))) if *p == song.path => words.as_str(),
+            Some((p, None)) if *p == song.path => return,
+            _ => "",
+        };
+        if words.trim().is_empty() {
+            return say(ui, "There are no lyrics in this song's file");
+        }
+        let text = utf16_of_lines(words);
+        let area = Rect::new(x, r.y + 88.0, w, r.bottom() - r.y - 96.0);
+        let tall = ui.r.measure_height(&text, &st.wrap, w) + 12.0;
+        self.lyrics_scroll = self.lyrics_scroll.clamp(0.0, (tall - area.h).max(0.0));
+        let y = area.y - self.lyrics_scroll;
+        ui.clip(area, |ui| {
+            ui.c.text(&text, &st.wrap, Rect::new(x, y, w, tall), TEXT);
+        });
     }
 
     fn draw_details(&mut self, ui: &mut Ui<'_, '_>, r: Rect) {
@@ -2878,7 +3494,10 @@ impl App for Player {
 
     /// Not the songs, which the arrows go through, nor the sliders and what is drawn.
     fn stops(&self, id: Id) -> bool {
-        !matches!(id, (ROW | BAND, _) | VOLUME | SEEK | SCROLL | VISUAL)
+        !matches!(
+            id,
+            (ROW | BAND | STARS, _) | VOLUME | SEEK | SCROLL | VISUAL
+        )
     }
 
     /// The selected song's menu.
@@ -2942,6 +3561,7 @@ impl App for Player {
             match self.panel {
                 Panel::Queue => self.draw_queue(ui, r),
                 Panel::Details => self.draw_details(ui, r),
+                Panel::Lyrics => self.draw_lyrics(ui, r),
                 _ => self.draw_equalizer(ui, r),
             }
         }
@@ -2998,6 +3618,11 @@ impl App for Player {
                         self.seek(f64::from(p) * long);
                     }
                     Some(Drag::Volume | Drag::Band(_)) => self.store.save(),
+                    Some(Drag::Queue(p, y)) => {
+                        if let Some(to) = self.queue_place(y) {
+                            self.move_in_queue(p, to);
+                        }
+                    }
                     _ => return false,
                 }
             }
@@ -3007,6 +3632,14 @@ impl App for Player {
             }
             Ev::Click(MORE) => self.more(cx.at, cx),
             Ev::Click(id) => self.clicked(id, cx),
+            Ev::Wheel { x, y, notches, .. }
+                if self.panel == Panel::Lyrics
+                    && x >= cx.size.0 - PANEL_W
+                    && y < cx.size.1 - BAR_H =>
+            {
+                let step = crow_win32::wheel::by(notches, 54.0, 300.0);
+                self.lyrics_scroll = (self.lyrics_scroll - step).max(0.0);
+            }
             Ev::Wheel { x, y, notches, .. } => {
                 let v = self.volume_r;
                 if Rect::new(v.x - 50.0, v.y - 20.0, v.w + 70.0, v.h + 40.0).contains(x, y) {
@@ -3057,6 +3690,7 @@ impl App for Player {
             }
             Ev::Timer(T_TICK) => {
                 self.tick_subtitles(cx);
+                self.count_play();
                 if silent() {
                     let (at, long) = self.time();
                     let name = self.now().map_or(String::new(), |s| s.title.clone());
@@ -3122,6 +3756,7 @@ impl App for Player {
                 self.transport = None;
                 self.visual = None;
                 power::keep_display_on(false);
+                self.write_all();
                 return false;
             }
             _ => return false,
@@ -3147,6 +3782,12 @@ impl Player {
                     self.tick_subtitles(cx);
                 }
                 News::Changed(path, r) => self.changed(path, r, cx),
+                News::Rated(path, rating, r) => self.was_rated(path, rating, r, cx),
+                News::Lyrics(path, words) => {
+                    if let Some(l) = self.lyrics.as_mut().filter(|l| l.0 == path) {
+                        l.1 = Some(words.unwrap_or_default());
+                    }
+                }
                 News::Art(path, bytes) => {
                     if let Some(s) = self.now().filter(|s| s.path == path)
                         && let Some(t) = &self.transport
@@ -3168,7 +3809,10 @@ impl Player {
                         self.at = self.following();
                     }
                     self.running = self.now();
+                    self.counted = false;
                     self.after();
+                    self.write_ratings(cx);
+                    self.read_lyrics(cx);
                     if let Some(s) = self.now() {
                         self.tell_windows(&s, cx);
                         if let Some(w) = self.win {
@@ -3232,6 +3876,13 @@ impl Player {
                 }
                 _ => return false,
             },
+            _ if taskbarlist::clicked(m).is_some() => match taskbarlist::clicked(m) {
+                Some(THUMB_PREV) => self.previous(cx),
+                Some(THUMB_PLAY) => self.toggle(cx),
+                Some(THUMB_NEXT) => self.next(false, cx),
+                _ => return false,
+            },
+            id if id == register("TaskbarButtonCreated") => self.button_created(cx),
             id if id == register(OPEN) => {
                 let files = take_left();
                 if files.is_empty() {
@@ -3304,6 +3955,11 @@ fn demo(p: &mut Player) {
                 track: i as u32 + 1,
                 year: *year,
                 seconds: 160.0 + ((i * 37 + k * 23) % 140) as f64,
+                // Some were given stars.
+                rating: match k % 3 {
+                    2 => library::rating((i as u32 * 7 + k as u32) % 6),
+                    _ => 0,
+                },
                 ..Default::default()
             });
         }
@@ -3315,6 +3971,16 @@ fn demo(p: &mut Player) {
             seconds: 412.0,
             ..Default::default()
         });
+    }
+    // Each album came a week after the one before; some songs were heard.
+    p.plays = Plays::default();
+    for (n, s) in songs.iter_mut().enumerate() {
+        s.added = 1_760_000_000 + (n as u64 / 8) * 604_800 + n as u64;
+    }
+    for (n, s) in songs.iter().enumerate().filter(|(n, _)| n % 7 == 3) {
+        for k in 0..(n % 5 + 1) {
+            p.plays.heard(&s.path, 1_765_000_000 + (n * 10 + k) as u64);
+        }
     }
     p.learn(songs);
     p.lists = ["Evening", "Running"].map(PathBuf::from).into();
@@ -3334,6 +4000,16 @@ fn snapshot(out: &str, what: &str, r: &Renderer) -> crow_win32::Result<()> {
     let mut size = SIZE;
     match what {
         "artists" => p.go(View::Artists),
+        "most" => p.go(View::Auto(Auto::Most)),
+        "lyrics" => {
+            p.panel = Panel::Lyrics;
+            let path = p.now().map(|s| s.path.clone()).unwrap_or_default();
+            let words = "The harbour lights are low tonight\nAnd every boat is home\n\n\
+                         I count the ropes, I count the waves\nI count the hours alone\n\n\
+                         So leave a lantern in the window, leave the door undone\n\
+                         The tide will turn, the morning comes\nAnd then the long way home";
+            p.lyrics = Some((path, Some(words.into())));
+        }
         "songs" => p.go(View::Songs),
         "films" => p.go(View::Films),
         "album" => p.go(View::Album(3)),
@@ -3341,7 +4017,7 @@ fn snapshot(out: &str, what: &str, r: &Renderer) -> crow_win32::Result<()> {
             p.panel = Panel::Equalizer;
             p.store.equalizer = true;
         }
-        "queue" => p.panel = Panel::Queue,
+        "queue" | "drag" => p.panel = Panel::Queue,
         "details" => {
             p.speed = 1.5;
             p.go(View::Album(3));
@@ -3369,7 +4045,13 @@ fn snapshot(out: &str, what: &str, r: &Renderer) -> crow_win32::Result<()> {
         "small" => size = SMALL,
         _ => {}
     }
-    app::snapshot(out, size, r, &mut p, |_| ())
+    app::snapshot(out, size, r, &mut p, |d| {
+        // The second song dragged below the fourth.
+        if what == "drag" {
+            let top = d.app.queue_rows.0;
+            d.app.drag = Some(Drag::Queue(1, top + 3.0 * 46.0 + 20.0));
+        }
+    })
 }
 
 fn main() -> ExitCode {
@@ -3560,5 +4242,168 @@ mod tests {
         let passed = |id: &Id| matches!(*id, (ROW, _) | VOLUME | SEEK | SCROLL);
         assert!(!all.iter().any(passed), "{all:?}");
         assert!(seen[1].is_empty());
+    }
+
+    #[test]
+    fn stars_are_sorted_and_wait_while_their_song_plays() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let out = std::env::temp_dir().join("crowshell-player-stars.png");
+        let out = out.to_string_lossy().into_owned();
+        let mut p = player(0);
+        demo(&mut p);
+        p.go(View::Album(3));
+        app::snapshot(&out, SIZE, &r, &mut p, |d| {
+            d.tell(Ev::Click((HEAD, 5)));
+        })
+        .unwrap();
+        let stars: Vec<u32> = p.rows.iter().map(|s| library::stars(s.rating)).collect();
+        assert_eq!(stars, [5, 4, 3, 3, 2, 2, 1, 0]);
+
+        // Silence: MPEG 1 layer 3.
+        let f = std::env::temp_dir().join(format!("crow-player-stars-{}.mp3", std::process::id()));
+        let mut frame = vec![0u8; 417];
+        frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
+        std::fs::write(&f, frame.repeat(80)).unwrap();
+        let song = Rc::new(Song::plain(&f));
+        let mut p = player(0);
+        (p.queue, p.running) = (vec![song.clone()], Some(song.clone()));
+        p.arrange(0);
+        app::snapshot(&out, SIZE, &r, &mut p, |d| {
+            d.app.target = Some(Target::Song(song.clone()));
+            d.tell(Ev::Picked(P_RATE + 4));
+            // It plays: not yet.
+            assert_eq!(d.app.unrated.len(), 1);
+            assert_eq!(d.app.rating(&song), 75);
+            d.tell(Ev::Click(STOP));
+            d.tell(Ev::Ready);
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&out);
+        assert!(p.unrated.is_empty() && p.note.is_none(), "{:?}", p.note);
+        assert_eq!(tags::read(&f).unwrap().rating, 75);
+        let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn the_player_makes_lists_of_what_was_added_heard_and_liked() {
+        let mut p = player(0);
+        demo(&mut p);
+        let added = p.auto(Auto::Added);
+        assert_eq!(added.len(), AUTO_MOST.min(80));
+        assert_eq!(added[0].album, "Sun on Tiles");
+        let most = p.auto(Auto::Most);
+        let counts: Vec<u32> = most.iter().map(|s| p.plays.of(&s.path).0).collect();
+        assert!(
+            counts.windows(2).all(|w| w[0] >= w[1]) && counts[0] > 1,
+            "{counts:?}"
+        );
+        let rated = p.auto(Auto::Rated);
+        assert!(rated.iter().all(|s| library::stars(s.rating) >= 4));
+        assert_eq!(library::stars(rated[0].rating), 5);
+        assert!(AUTOS.iter().all(|a| p.has_auto(a.0)));
+        p.go(View::Auto(Auto::Played));
+        assert_eq!(p.rows.len(), most.len());
+        // Nothing heard: no such lists.
+        p.plays = Plays::default();
+        assert!(!p.has_auto(Auto::Played) && !p.has_auto(Auto::Most));
+        // Heard: half of it, or four minutes of a long one.
+        assert!(!heard(59.0, 120.0) && heard(60.0, 120.0) && heard(240.0, 3600.0));
+        assert!(!heard(10.0, 0.0));
+    }
+
+    #[test]
+    fn the_preview_buttons_have_pictures() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        assert!(thumb_icons(&r, 96).is_some() && thumb_icons(&r, 144).is_some());
+        let p = thumb_picture(&r, '\u{F8AD}', 24).unwrap();
+        let seen = |a: u8| p.data.chunks(4).filter(|px| px[3] > a).count();
+        // A sign in the middle, and room around it.
+        assert!(
+            seen(200) > 20 && seen(0) < 24 * 24 / 2,
+            "{} {}",
+            seen(200),
+            seen(0)
+        );
+        assert_eq!(&p.data[..4], &[0, 0, 0, 0]);
+        if let Some(out) = std::env::var_os("CROWSHELL_PLAYER_THUMB") {
+            r.save(&p, &out.to_string_lossy()).unwrap();
+        }
+    }
+
+    #[test]
+    fn songs_are_dragged_to_another_place_in_the_queue() {
+        let mut p = player(5);
+        p.arrange(2);
+        let titles = |p: &Player| -> String {
+            let all = p.order.iter().map(|i| p.queue[*i].title.as_str());
+            all.collect::<Vec<_>>().join("")
+        };
+        // What plays goes along.
+        p.move_in_queue(2, 4);
+        assert_eq!((titles(&p), p.at), ("01342".into(), Some(4)));
+        p.move_in_queue(0, 4);
+        assert_eq!((titles(&p), p.at), ("13420".into(), Some(3)));
+        p.move_in_queue(4, 0);
+        assert_eq!((titles(&p), p.at), ("01342".into(), Some(4)));
+        p.move_in_queue(1, 9);
+        assert_eq!(titles(&p), "01342");
+        assert_eq!(p.now().unwrap().title, "2");
+        // Rows of 46 from 100 on, the first being the second in the order.
+        p.queue_rows = (100.0, 1, 3);
+        let at = |y| p.queue_place(y);
+        assert_eq!(
+            [at(90.0), at(120.0), at(150.0), at(500.0)],
+            [Some(1), Some(1), Some(2), Some(3)]
+        );
+        p.queue_rows = (100.0, 0, 0);
+        assert_eq!(p.queue_place(120.0), None);
+    }
+
+    #[test]
+    fn the_words_of_what_plays_are_shown() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        // An MP3 with words, as Windows Media Player wrote them (USLT, UTF-16).
+        let mut body = vec![1u8];
+        body.extend(b"eng");
+        body.extend([0xFF, 0xFE, 0, 0, 0xFF, 0xFE]);
+        body.extend(
+            "Low tide\r\nHigh tide"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
+        let mut mp3 = b"ID3\x03\0\0\0\0\0".to_vec();
+        mp3.push(body.len() as u8 + 10);
+        mp3.extend(b"USLT");
+        mp3.extend((body.len() as u32).to_be_bytes());
+        mp3.extend([0, 0]);
+        mp3.extend(body);
+        let mut frame = vec![0u8; 417];
+        frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
+        mp3.extend(frame.repeat(20));
+        let f = std::env::temp_dir().join(format!("crow-player-words-{}.mp3", std::process::id()));
+        std::fs::write(&f, mp3).unwrap();
+        let mut p = player(0);
+        p.queue = vec![Rc::new(Song::plain(&f))];
+        p.arrange(0);
+        let out = std::env::temp_dir().join("crowshell-player-words.png");
+        let out = out.to_string_lossy().into_owned();
+        app::snapshot(&out, SIZE, &r, &mut p, |d| {
+            d.mods.ctrl = true;
+            d.tell(Ev::Key(u16::from(b'L')));
+            d.tell(Ev::Ready);
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(p.panel, Panel::Lyrics);
+        let words = p.lyrics.and_then(|l| l.1);
+        assert_eq!(words.as_deref(), Some("Low tide\r\nHigh tide"));
+        assert_eq!(
+            utf16_of_lines("\r\nA\r\nB\rC\n"),
+            "A\nB\nC".encode_utf16().collect::<Vec<_>>()
+        );
     }
 }

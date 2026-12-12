@@ -28,8 +28,8 @@ use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
 use windows::Win32::UI::Shell::{
-    ITaskbarList3, SHLockShared, SHUnlockShared, TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS,
-    TBPF_NORMAL, TBPF_PAUSED, TaskbarList,
+    self as ui_shell, ITaskbarList3, SHLockShared, SHUnlockShared, TBPF_ERROR, TBPF_INDETERMINATE,
+    TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, THUMBBUTTON, TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CopyIcon, CreateWindowExW, DefWindowProcW, DestroyIcon, HICON, HWND_MESSAGE, RegisterClassExW,
@@ -398,10 +398,95 @@ impl Reporter {
     }
 }
 
+/// A button for a window's own preview ([`ThumbBar`]).
+pub struct Thumb<'a> {
+    pub id: u32,
+    pub icon: &'a Icon,
+    pub tip: &'a str,
+    pub enabled: bool,
+}
+
+/// Buttons in a window's own preview on the taskbar (Explorer's, or the dock's), as Windows
+/// Media Player had them. Made after the window was told `TaskbarButtonCreated`, and again
+/// when it is told so again. A click comes as `WM_COMMAND` ([`clicked`]).
+/// <https://learn.microsoft.com/en-us/windows/win32/shell/taskbar-extensions#thumbnail-toolbars>
+pub struct ThumbBar {
+    list: ITaskbarList3,
+    win: Win,
+    /// What was shown last: ids, icons, tips, whether enabled.
+    shown: Option<Vec<(u32, isize, String, bool)>>,
+}
+
+impl ThumbBar {
+    /// On the window's thread, which has a COM apartment.
+    pub fn new(win: Win) -> crate::Result<Self> {
+        // SAFETY: COM is initialized on this thread; the object stays on it.
+        let list: ITaskbarList3 = unsafe {
+            let list: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
+            list.HrInit()?;
+            list
+        };
+        Ok(Self {
+            list,
+            win,
+            shown: None,
+        })
+    }
+
+    /// Shows the buttons: at most seven, and always as many as the first time (Windows keeps
+    /// their places). The icons are copied by the taskbar.
+    pub fn show(&mut self, buttons: &[Thumb<'_>]) -> crate::Result<()> {
+        let now: Vec<_> = buttons
+            .iter()
+            .take(MAX_BUTTONS)
+            .map(|b| (b.id, b.icon.raw().0 as isize, b.tip.to_string(), b.enabled))
+            .collect();
+        if self.shown.as_ref() == Some(&now) {
+            return Ok(());
+        }
+        let all: Vec<THUMBBUTTON> = buttons
+            .iter()
+            .take(MAX_BUTTONS)
+            .map(|b| {
+                let mut t = THUMBBUTTON {
+                    dwMask: ui_shell::THB_ICON | ui_shell::THB_TOOLTIP | ui_shell::THB_FLAGS,
+                    iId: b.id,
+                    hIcon: b.icon.raw(),
+                    dwFlags: match b.enabled {
+                        true => ui_shell::THBF_ENABLED,
+                        false => ui_shell::THBF_DISABLED,
+                    },
+                    ..Default::default()
+                };
+                let tip: Vec<u16> = b.tip.encode_utf16().take(t.szTip.len() - 1).collect();
+                t.szTip[..tip.len()].copy_from_slice(&tip);
+                t
+            })
+            .collect();
+        let h = self.win.hwnd().raw();
+        // SAFETY: our own window; the buttons are read during the call.
+        unsafe {
+            match self.shown {
+                None => self.list.ThumbBarAddButtons(h, &all)?,
+                Some(_) => self.list.ThumbBarUpdateButtons(h, &all)?,
+            }
+        }
+        self.shown = Some(now);
+        Ok(())
+    }
+}
+
+const THBN_CLICKED: usize = 0x1800;
+
+/// Which button of a window's preview was clicked, if the message says one was.
+pub fn clicked(m: &crate::Msg) -> Option<u32> {
+    let ours = m.id == WM_COMMAND && m.wparam >> 16 & 0xFFFF == THBN_CLICKED;
+    ours.then_some((m.wparam & 0xFFFF) as u32)
+}
+
 /// Tells a window that its button was clicked, as the taskbar does.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-thumbbaraddbuttons>
 pub fn press(h: Hwnd, id: u32) {
-    const THBN_CLICKED: usize = 0x1800;
     h.allow_foreground();
     h.post(WM_COMMAND, THBN_CLICKED << 16 | (id as usize & 0xFFFF), 0);
 }
@@ -690,6 +775,24 @@ fn read_shared(handle: isize, pid: u32) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_button_says_it_was_clicked() {
+        let m = |id, wparam| crate::Msg {
+            id,
+            wparam,
+            lparam: 0,
+        };
+        assert_eq!(clicked(&m(WM_COMMAND, 0x1800 << 16 | 3)), Some(3));
+        assert_eq!(clicked(&m(WM_COMMAND, 3)), None);
+        assert_eq!(clicked(&m(WM_USER, 0x1800 << 16 | 3)), None);
+        // Its picture is an icon of our own.
+        let mut px = vec![0u8; 16 * 16 * 4];
+        px[..8].copy_from_slice(&[128, 128, 128, 128, 255, 255, 255, 255]);
+        assert!(Icon::from_pixels(16, 16, &px).is_some());
+        assert!(Icon::from_pixels(16, 15, &px).is_none());
+        assert!(Icon::from_pixels(0, 0, &[]).is_none());
+    }
 
     fn list(buttons: &[(u32, u32, &str, u32)]) -> Vec<u8> {
         let mut b = (buttons.len() as u32).to_le_bytes().to_vec();
