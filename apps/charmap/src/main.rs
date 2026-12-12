@@ -926,7 +926,21 @@ impl Window {
 /// The page of a font's file, in a window of its own.
 fn show_font(shot: Option<&str>, font: &str, args: &[String]) -> crow_win32::Result<()> {
     let r = Renderer::new()?;
-    let mut v = viewer::Viewer::new(&r, &viewer::find(font))?;
+    let path = viewer::find(font);
+    let mut v = match viewer::Viewer::new(&r, &path) {
+        Ok(v) => v,
+        // Opened from Files: without a word, nothing at all would happen.
+        Err(e) if shot.is_none() => {
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            let text = format!(
+                "{} is not a font Windows can read. It may be damaged.\n\n{e}",
+                name.to_string_lossy()
+            );
+            crow_win32::shell::message("Character map", &text);
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     if let Some(out) = shot {
         return app::snapshot(out, viewer::SIZE, &r, &mut v, |d| {
             if !args.is_empty() {

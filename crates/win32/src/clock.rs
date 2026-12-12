@@ -128,15 +128,32 @@ pub fn from_unix(t: u64) -> Option<LocalTime> {
 /// The moment near `t` at which clocks here show `minute` of the day: counted from now, a time
 /// of another day is off by what the clocks are put forward or back until then.
 pub fn at_minute(t: u64, minute: u32) -> u64 {
-    let t = t.saturating_add(30) / 60 * 60;
-    let Some(l) = from_unix(t) else { return t };
-    let shown = i64::from(l.hour()) * 60 + i64::from(l.minute());
-    let by = (i64::from(minute) - shown + 720).rem_euclid(1440) - 720;
+    at_minute_in(t, minute, shown_minute)
+}
+
+/// The minute of the day clocks here show at a moment.
+pub fn shown_minute(t: u64) -> Option<u32> {
+    let l = from_unix(t)?;
+    Some(u32::from(l.hour()) * 60 + u32::from(l.minute()))
+}
+
+/// [`at_minute`] where clocks show `shown`. A minute the clocks skip when they are put forward
+/// is the moment as far after the jump (2:30 is 3:30 then), as Windows has it.
+pub fn at_minute_in(t: u64, minute: u32, shown: impl Fn(u64) -> Option<u32>) -> u64 {
+    let whole = t.saturating_add(30) / 60 * 60;
+    let Some(now) = shown(whole) else { return t };
+    let t = whole;
+    let by = (i64::from(minute) - i64::from(now) + 720).rem_euclid(1440) - 720;
     // Not more than clocks are ever changed by.
     if by.abs() > 180 {
         return t;
     }
-    t.saturating_add_signed(by * 60)
+    let near = t.saturating_add_signed(by * 60);
+    if shown(near) == Some(minute) {
+        near
+    } else {
+        t.max(near)
+    }
 }
 
 /// Day of the week, 0 = Sunday (Sakamoto's method).
@@ -442,6 +459,33 @@ fn format(mut f: impl FnMut(Option<&mut [u16]>) -> i32) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Clocks an hour ahead of UTC, two from `change` on (forward) or the other way round.
+    fn zone(change: u64, forward: bool) -> impl Fn(u64) -> Option<u32> {
+        move |t: u64| {
+            let ahead = if (t >= change) == forward { 7200 } else { 3600 };
+            Some(((t + ahead) / 60 % 1440) as u32)
+        }
+    }
+
+    #[test]
+    fn minutes_around_a_change_of_the_clocks() {
+        // At 1:00 UTC of a day (its moment 90_000) clocks go from 2:00 to 3:00.
+        let change = 86_400 + 3600;
+        let spring = zone(change, true);
+        let utc = |h: u64, m: u64| 86_400 + h * 3600 + m * 60;
+        // 7:00 counted from the evening before is an hour late; it is 7:00 again.
+        assert_eq!(at_minute_in(utc(6, 0), 7 * 60, &spring), utc(5, 0));
+        // 2:30 is not shown that night: half an hour after the jump, not an hour before it.
+        assert_eq!(at_minute_in(utc(1, 30), 150, &spring), utc(1, 30));
+        assert_eq!(at_minute_in(utc(0, 30), 150, &spring), utc(1, 30));
+        // 1:30 is there, before it.
+        assert_eq!(at_minute_in(utc(0, 30), 90, &spring), utc(0, 30));
+        // Back in the autumn: 7:00 counted from the evening before is an hour early.
+        let autumn = zone(change, false);
+        assert_eq!(at_minute_in(utc(5, 0), 7 * 60, &autumn), utc(6, 0));
+        assert_eq!(at_minute_in(utc(4, 0), 7 * 60, |_| None), utc(4, 0));
+    }
 
     #[test]
     fn dates_in_words_are_in_the_users_order() {

@@ -12,12 +12,17 @@ use crate::rtf;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Format {
     Rtf,
-    /// Text, whose lines end with a line feed only or not.
+    /// Text, whose lines end with a line feed only or not, and that begins with a byte order
+    /// mark or not.
     Utf8 {
         lf: bool,
+        bom: bool,
     },
+    /// Big-endian or not, with a mark or not.
     Utf16 {
         lf: bool,
+        big: bool,
+        bom: bool,
     },
     Ansi {
         lf: bool,
@@ -73,21 +78,44 @@ pub fn load(path: &Path) -> Result<Loaded, String> {
 }
 
 fn decode(b: Vec<u8>) -> (String, Format) {
+    let utf16 = |b: &[u8], big: bool| {
+        let u: Vec<u16> = b
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| match big {
+                true => u16::from_be_bytes(*c),
+                false => u16::from_le_bytes(*c),
+            })
+            .collect();
+        String::from_utf16_lossy(&u)
+    };
     let (text, kind): (String, fn(bool) -> Format) = match b.as_slice() {
-        [0xFF, 0xFE, rest @ ..] => {
-            let u: Vec<u16> = rest
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes(*c))
-                .collect();
-            (String::from_utf16_lossy(&u), |lf| Format::Utf16 { lf })
-        }
+        [0xFF, 0xFE, rest @ ..] => (utf16(rest, false), |lf| Format::Utf16 {
+            lf,
+            big: false,
+            bom: true,
+        }),
+        [0xFE, 0xFF, rest @ ..] => (utf16(rest, true), |lf| Format::Utf16 {
+            lf,
+            big: true,
+            bom: true,
+        }),
+        b if looks_utf16(b) == Some(false) => (utf16(b, false), |lf| Format::Utf16 {
+            lf,
+            big: false,
+            bom: false,
+        }),
+        b if looks_utf16(b) == Some(true) => (utf16(b, true), |lf| Format::Utf16 {
+            lf,
+            big: true,
+            bom: false,
+        }),
         _ => match String::from_utf8(b) {
-            Ok(s) => {
-                let s = s.strip_prefix('\u{FEFF}').map(String::from).unwrap_or(s);
-                (s, |lf| Format::Utf8 { lf })
-            }
+            Ok(s) => match s.strip_prefix('\u{FEFF}') {
+                Some(s) => (s.to_string(), |lf| Format::Utf8 { lf, bom: true }),
+                None => (s, |lf| Format::Utf8 { lf, bom: false }),
+            },
             Err(e) => (codepage::decode(codepage::ansi(), e.as_bytes()), |lf| {
                 Format::Ansi { lf }
             }),
@@ -95,6 +123,24 @@ fn decode(b: Vec<u8>) -> (String, Format) {
     };
     let lf = text.contains('\n') && !text.contains("\r\n");
     (text, kind(lf))
+}
+
+/// Text is UTF-16 without saying so when every other byte of its start is zero (as Notepad
+/// has it); whether it is big-endian.
+fn looks_utf16(b: &[u8]) -> Option<bool> {
+    let b = &b[..b.len().min(4096) & !1];
+    if b.len() < 4 {
+        return None;
+    }
+    let zeros = |odd: usize| b.iter().skip(odd).step_by(2).filter(|&&c| c == 0).count();
+    let (even, odd, n) = (zeros(0), zeros(1), b.len() / 2);
+    if odd * 10 > n * 7 && even * 10 < n {
+        Some(false)
+    } else if even * 10 > n * 7 && odd * 10 < n {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 /// Text as paragraphs.
@@ -121,12 +167,20 @@ pub fn bytes(d: &Doc, f: Format) -> Vec<u8> {
     };
     match f {
         Format::Rtf => rtf::write(&d.paras).into_bytes(),
-        Format::Utf8 { lf } => text(lf).into_bytes(),
-        Format::Utf16 { lf } => "\u{FEFF}"
-            .encode_utf16()
-            .chain(text(lf).encode_utf16())
-            .flat_map(u16::to_le_bytes)
-            .collect(),
+        Format::Utf8 { lf, bom } => {
+            let mark = if bom { "\u{FEFF}" } else { "" };
+            format!("{mark}{}", text(lf)).into_bytes()
+        }
+        Format::Utf16 { lf, big, bom } => {
+            let mark = if bom { "\u{FEFF}" } else { "" };
+            format!("{mark}{}", text(lf))
+                .encode_utf16()
+                .flat_map(|u| match big {
+                    true => u.to_be_bytes(),
+                    false => u.to_le_bytes(),
+                })
+                .collect()
+        }
         Format::Ansi { lf } => {
             let t = text(lf);
             match codepage::encode(codepage::ansi(), &t) {
@@ -245,8 +299,12 @@ mod tests {
 
     #[test]
     fn text_stays_as_it_was() {
-        let cases: [&[u8]; 5] = [
+        let cases: [&[u8]; 9] = [
+            b"\xFE\xFF\0a\0\r\0\n\0b",
+            b"H\0i\0\r\0\n\0t\0h\0e\0r\0e\0",
+            b"\0H\0i\0\r\0\n\0t\0h\0e\0r\0e",
             b"one\r\ntwo\r\n",
+            b"\xEF\xBB\xBFcsv;caf\xC3\xA9\r\n",
             b"one\ntwo",
             "caf\u{e9} \u{1F600}\n".as_bytes(),
             b"\xFF\xFEa\0\r\0\n\0b\0",
@@ -257,6 +315,8 @@ mod tests {
             let d = Doc::of(lines(&t));
             assert_eq!(bytes(&d, f), b, "{f:?}");
             assert!(d.plain());
+            // Letters, not letters and zeros.
+            assert!(!t.contains('\0'), "{f:?}");
         }
         let (t, f) = decode(b"caf\xe9".to_vec());
         assert!(matches!(f, Format::Ansi { lf: false }));

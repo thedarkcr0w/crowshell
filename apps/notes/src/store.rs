@@ -197,14 +197,21 @@ fn escape(s: &str) -> String {
             c => out.push(c),
         }
     }
-    // Spaces at the ends would be lost with the line's.
+    // Spaces at the ends would be lost with the line's; others than a space or a tab (an
+    // ideographic space begins many a Japanese paragraph) as their number.
+    let mark = |c: char| match c {
+        ' ' => "\\s".to_string(),
+        '\t' => "\\t".to_string(),
+        c => format!("\\u{{{:x}}}", u32::from(c)),
+    };
     if out.starts_with(char::is_whitespace) {
         let c = out.remove(0);
-        out.insert_str(0, if c == '\t' { "\\t" } else { "\\s" });
+        out.insert_str(0, &mark(c));
     }
-    if out.ends_with(char::is_whitespace) {
-        let c = out.pop();
-        out.push_str(if c == Some('\t') { "\\t" } else { "\\s" });
+    if out.ends_with(char::is_whitespace)
+        && let Some(c) = out.pop()
+    {
+        out.push_str(&mark(c));
     }
     out
 }
@@ -222,6 +229,22 @@ fn unescape(s: &str) -> String {
             Some('r') => out.push('\r'),
             Some('s') => out.push(' '),
             Some('t') => out.push('\t'),
+            Some('u') => {
+                let rest = it.as_str();
+                let c = rest
+                    .strip_prefix('{')
+                    .and_then(|r| r.split_once('}'))
+                    .and_then(|(hex, _)| u32::from_str_radix(hex, 16).ok())
+                    .and_then(char::from_u32);
+                match c {
+                    Some(c) => {
+                        out.push(c);
+                        let n = rest.find('}').map_or(0, |i| i + 1);
+                        it = rest[n..].chars();
+                    }
+                    None => out.push('u'),
+                }
+            }
             Some(o) => out.push(o),
             None => out.push('\\'),
         }
@@ -606,6 +629,23 @@ mod tests {
         assert_eq!(back.all().count(), 2);
         let third = back.add(note("third"));
         assert!(third > other);
+    }
+
+    /// Japanese paragraphs begin with an ideographic space; a note's text ends where it ends.
+    #[test]
+    fn every_space_at_the_ends_stays() {
+        for text in [
+            "\u{3000}日本\u{3000}",
+            "\u{a0}a\u{2028}",
+            " \t x \t ",
+            "\\u{3000}",
+            "a\\u{zz}\\u",
+        ] {
+            let mut s = Store::empty();
+            s.add(note(text));
+            let back = Store::parse(&s.to_text());
+            assert_eq!(back.all().next().unwrap().text, text);
+        }
     }
 
     #[test]

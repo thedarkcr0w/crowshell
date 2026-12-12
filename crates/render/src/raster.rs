@@ -289,48 +289,52 @@ impl Renderer {
             &opaque
         };
         let tmp = path.with_extension(format!("{ext}.new"));
-        // SAFETY: the source buffer is as `Pixels` says; strings and structs outlive their
-        // calls; all objects are released before the file is renamed.
-        unsafe {
-            let src = wic.CreateBitmapFromMemory(
-                p.width,
-                p.height,
-                &GUID_WICPixelFormat32bppPBGRA,
-                p.width * 4,
-                data,
-            )?;
-            let name = crow_win32::wide(&tmp.to_string_lossy());
-            let stream = wic.CreateStream()?;
-            stream.InitializeFromFilename(PCWSTR(name.as_ptr()), GENERIC_WRITE.0)?;
-            let encoder = wic.CreateEncoder(&container, core::ptr::null())?;
-            encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
-            let mut frame: Option<IWICBitmapFrameEncode> = None;
-            encoder.CreateNewFrame(&mut frame, core::ptr::null_mut())?;
-            let frame = frame.ok_or_else(crow_win32::Error::empty)?;
-            frame.Initialize(None)?;
-            frame.SetSize(p.width, p.height)?;
-            frame.SetPixelFormat(&mut format)?;
-            let c = wic.CreateFormatConverter()?;
-            let mut dither = WICBitmapDitherTypeNone;
-            let (mut palette, mut kind) = (None, WICBitmapPaletteTypeMedianCut);
-            if container == GUID_ContainerFormatGif {
-                let p = wic.CreatePalette()?;
-                p.InitializeFromBitmap(&src, 256, false)?;
-                frame.SetPalette(&p)?;
-                dither = WICBitmapDitherTypeErrorDiffusion;
-                (palette, kind) = (Some(p), WICBitmapPaletteTypeCustom);
+        // What could not be written whole goes again, and the file there stays as it was.
+        let mut write = || -> Result<()> {
+            // SAFETY: the source buffer is as `Pixels` says; strings and structs outlive their
+            // calls; all objects are released when this ends, before the file is renamed.
+            unsafe {
+                let src = wic.CreateBitmapFromMemory(
+                    p.width,
+                    p.height,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    p.width * 4,
+                    data,
+                )?;
+                let name = crow_win32::wide(&tmp.to_string_lossy());
+                let stream = wic.CreateStream()?;
+                stream.InitializeFromFilename(PCWSTR(name.as_ptr()), GENERIC_WRITE.0)?;
+                let encoder = wic.CreateEncoder(&container, core::ptr::null())?;
+                encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+                let mut frame: Option<IWICBitmapFrameEncode> = None;
+                encoder.CreateNewFrame(&mut frame, core::ptr::null_mut())?;
+                let frame = frame.ok_or_else(crow_win32::Error::empty)?;
+                frame.Initialize(None)?;
+                frame.SetSize(p.width, p.height)?;
+                frame.SetPixelFormat(&mut format)?;
+                let c = wic.CreateFormatConverter()?;
+                let mut dither = WICBitmapDitherTypeNone;
+                let (mut palette, mut kind) = (None, WICBitmapPaletteTypeMedianCut);
+                if container == GUID_ContainerFormatGif {
+                    let p = wic.CreatePalette()?;
+                    p.InitializeFromBitmap(&src, 256, false)?;
+                    frame.SetPalette(&p)?;
+                    dither = WICBitmapDitherTypeErrorDiffusion;
+                    (palette, kind) = (Some(p), WICBitmapPaletteTypeCustom);
+                }
+                c.Initialize(&src, &format, dither, palette.as_ref(), 0.0, kind)?;
+                let source: IWICBitmapSource = c.cast()?;
+                frame.WriteSource(&source, core::ptr::null())?;
+                frame.Commit()?;
+                encoder.Commit()?;
             }
-            c.Initialize(&src, &format, dither, palette.as_ref(), 0.0, kind)?;
-            let source: IWICBitmapSource = c.cast()?;
-            frame.WriteSource(&source, core::ptr::null())?;
-            frame.Commit()?;
-            encoder.Commit()?;
-        }
-        if let Err(e) = std::fs::rename(&tmp, path) {
+            Ok(())
+        };
+        let done = write().and_then(|()| Ok(std::fs::rename(&tmp, path)?));
+        if done.is_err() {
             let _ = std::fs::remove_file(&tmp);
-            return Err(e.into());
         }
-        Ok(())
+        done
     }
 }
 
@@ -708,9 +712,18 @@ mod tests {
             let back = r.decode_photo(&f.to_string_lossy(), (100, 100), 0).unwrap();
             assert_eq!(back.pixels.data, all.data, "{}", f.display());
         }
-        for f in [path, jpg, tif, gif] {
+        for f in [path.clone(), jpg, tif, gif] {
             let _ = std::fs::remove_file(f);
         }
+        // What JPEG can't hold is not saved, and leaves nothing behind.
+        let wide = crate::Pixels {
+            width: 70_000,
+            height: 1,
+            data: vec![255; 280_000],
+        };
+        let jpg = path.with_extension("wide.jpg");
+        assert!(r.save_picture(&jpg, &wide).is_err());
+        assert!(!jpg.exists() && !jpg.with_extension("jpg.new").exists());
         let big = r.resized(&all, 8, 6, false).unwrap();
         assert_eq!((big.width, big.height, big.data.len()), (8, 6, 192));
         assert_eq!(&big.data[..4], &[1, 2, 3, 255]);

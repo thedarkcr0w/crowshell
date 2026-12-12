@@ -496,7 +496,10 @@ impl Write {
         let format = match file::is_text(&path) {
             false => Format::Rtf,
             true if same => self.format,
-            true => Format::Utf8 { lf: false },
+            true => Format::Utf8 {
+                lf: false,
+                bom: false,
+            },
         };
         if !sure {
             let gone = if format != Format::Rtf && !self.doc.plain() {
