@@ -2870,6 +2870,17 @@ impl App for Player {
         self.small.is_none()
     }
 
+    /// Tab goes through the controls, the places, the albums and artists, as in Windows
+    /// Media Player; not while a name or a song's details are typed, which have their own.
+    fn tabs(&self) -> bool {
+        self.details.is_none() && self.naming.is_none() && self.full.is_none()
+    }
+
+    /// Not the songs, which the arrows go through, nor the sliders and what is drawn.
+    fn stops(&self, id: Id) -> bool {
+        !matches!(id, (ROW | BAND, _) | VOLUME | SEEK | SCROLL | VISUAL)
+    }
+
     /// The selected song's menu.
     fn menu_at(&self) -> Option<(f32, f32)> {
         let r = self.selected_at.filter(|_| self.small.is_none())?;
@@ -3521,5 +3532,33 @@ mod tests {
         assert!(asked[1].is_some_and(|n| n > 3), "{asked:?}");
         assert_eq!(asked[2], None);
         assert!(matches!(p.target, Some(Target::Song(_))));
+    }
+
+    #[test]
+    fn tab_goes_through_the_controls_not_the_songs() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let mut p = player(0);
+        demo(&mut p);
+        p.go(View::Songs);
+        let out = std::env::temp_dir().join("crowshell-player-tabs.png");
+        let out = out.to_string_lossy().into_owned();
+        let mut seen = Vec::new();
+        app::snapshot(&out, SIZE, &r, &mut p, |d| {
+            seen.push(d.stops());
+            // Naming a playlist: Tab is the field's.
+            d.app.naming = Some(Field::default());
+            let _ = d.draw();
+            seen.push(d.stops());
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&out);
+        let all = &seen[0];
+        for id in [PLAY, NEXT, PREV, SHUFFLE, REPEAT, MUTE, (NAV, 0)] {
+            assert!(all.contains(&id), "{id:?} in {all:?}");
+        }
+        let passed = |id: &Id| matches!(*id, (ROW, _) | VOLUME | SEEK | SCROLL);
+        assert!(!all.iter().any(passed), "{all:?}");
+        assert!(seen[1].is_empty());
     }
 }
