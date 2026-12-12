@@ -7,6 +7,9 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shassocenumhandlers>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-iassochandler>
 //!
+//! Packaged apps that only Explorer can open (a UWP app such as the Store) are left out while
+//! it doesn't run ([`crate::storeapps::needs_explorer`]): choosing one would do nothing.
+//!
 //! Needs a COM apartment.
 
 use std::collections::BTreeMap;
@@ -14,10 +17,11 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::System::Com::{CoTaskMemFree, IDataObject};
 use windows::Win32::UI::Shell::{
-    ASSOC_FILTER_RECOMMENDED, BHID_DataObject, IAssocHandler, IEnumAssocHandlers, IShellItem,
-    SHAssocEnumHandlers, SHAssocEnumHandlersForProtocolByApplication, SHCreateItemFromParsingName,
+    ASSOC_FILTER_RECOMMENDED, BHID_DataObject, IAssocHandler, IEnumAssocHandlers,
+    IObjectWithAppUserModelID, IShellItem, SHAssocEnumHandlers,
+    SHAssocEnumHandlersForProtocolByApplication, SHCreateItemFromParsingName,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{Interface, PCWSTR, PWSTR};
 
 /// CrowShell's picture viewer, and what it opens.
 const PHOTOS: &str = "crowshell-photos.exe";
@@ -111,6 +115,19 @@ fn id_of(h: &IAssocHandler) -> Option<String> {
     take(unsafe { h.GetName() })
 }
 
+/// The packaged app ("Name_id!App") a handler is, where it is one: its name is the app's name.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-iobjectwithappusermodelid>
+fn app_of(h: &IAssocHandler) -> Option<String> {
+    let o: IObjectWithAppUserModelID = h.cast().ok()?;
+    // SAFETY: a live interface; the string is the caller's to free (`take`).
+    take(unsafe { o.GetAppID() }).filter(|id| id.contains('!'))
+}
+
+/// Whether a handler is a packaged app that can't open anything while Explorer doesn't run.
+fn cannot_open(h: &IAssocHandler, explorer: bool) -> bool {
+    !explorer && app_of(h).is_some_and(|a| crate::storeapps::needs_explorer(&a))
+}
+
 /// CrowShell's own programs for it, the one to look at it first.
 fn own(assoc: &str) -> impl Iterator<Item = (&'static str, &'static str)> + use<> {
     let all: [(&[&str], _, _); 7] = [
@@ -142,7 +159,11 @@ fn ours(assoc: &str) -> Vec<Handler> {
 /// The programs that open `assoc`, CrowShell's first.
 pub fn list(assoc: &str) -> Vec<Handler> {
     let mut v: Vec<Handler> = ours(assoc);
+    let explorer = crate::taskbar::primary().is_some();
     for h in windows(assoc) {
+        if cannot_open(&h, explorer) {
+            continue;
+        }
         // SAFETY: a live interface.
         let (Some(id), Some(name)) = (id_of(&h), take(unsafe { h.GetUIName() })) else {
             continue;
@@ -189,6 +210,9 @@ pub fn open(target: &str, id: &str) -> crate::Result<()> {
         None if program => return crate::shell::run(id, &format!("\"{target}\"")),
         None => return Err(crate::Error::empty()),
     };
+    if cannot_open(&h, crate::taskbar::primary().is_some()) {
+        return Err(crate::storeapps::needs_explorer_error());
+    }
     let w = crate::wide(target);
     // SAFETY: as in `windows`; a NUL-terminated path.
     unsafe {
@@ -213,6 +237,19 @@ fn assoc_of(target: &str) -> Option<String> {
         .to_string_lossy()
         .into_owned();
     local.then(|| format!(".{ext}"))
+}
+
+/// A file that Windows opens with a packaged app that only Explorer can open, while it doesn't
+/// run: CrowShell's own program for its kind instead, else the error that says why it can't
+/// open. `None` for all else.
+pub(crate) fn instead_of_store_app(target: &str) -> Option<crate::Result<String>> {
+    let assoc = assoc_of(target).filter(|a| a.starts_with('.'))?;
+    let app = crate::defaults::store_app_of_files(&assoc)?;
+    if !crate::storeapps::cannot_open_now(&app) {
+        return None;
+    }
+    let ours = ours(&assoc).into_iter().next().map(|h| h.id);
+    Some(ours.ok_or_else(crate::storeapps::needs_explorer_error))
 }
 
 // --- The user's choice ------------------------------------------------------------------------
@@ -305,6 +342,42 @@ mod tests {
         let c = parse(".JPG = C:\\a=b.exe\njunk\n");
         assert_eq!(c.get(".jpg").map(String::as_str), Some(r"C:\a=b.exe"));
         assert_eq!(c.len(), 1);
+    }
+
+    /// Which packaged apps open what on this PC, and whether they can without Explorer
+    /// (reads only):
+    /// `cargo test -p crow-win32 handlers::tests::tells_store_apps_apart -- --ignored --exact --nocapture`
+    #[test]
+    #[ignore]
+    fn tells_store_apps_apart() {
+        let _com = crate::com::init_sta().unwrap();
+        let kinds = [".msix", ".appx", ".jpg", ".png", ".mp4", ".mp3", ".pdf"];
+        let links = ["ms-windows-store", "windowsdefender", "ms-settings", "http"];
+        for k in kinds.iter().chain(&links) {
+            for h in windows(k) {
+                let Some(app) = app_of(&h) else { continue };
+                let needs = crate::storeapps::needs_explorer(&app);
+                println!("{k}: {app} needs Explorer: {needs}");
+            }
+            if k.starts_with('.') {
+                println!("  default {:?}", crate::defaults::store_app_of_files(k));
+            }
+        }
+        // What is known of them all is right: the Store is no desktop program, App Installer is.
+        assert!(crate::storeapps::needs_explorer(
+            "Microsoft.WindowsStore_8wekyb3d8bbwe!App"
+        ));
+        assert!(!crate::storeapps::needs_explorer(
+            "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe!App"
+        ));
+        // (Only the kind of file counts: nothing is made.)
+        for k in kinds {
+            let f = std::env::temp_dir().join(format!("a{k}"));
+            println!(
+                "{k} verbs only Explorer can do: {:?}",
+                crate::storeapps::verbs_needing_explorer(&f)
+            );
+        }
     }
 
     /// Reads only.
