@@ -6,10 +6,10 @@
 //! 100 %, drag moves a zoomed picture, and drags one that isn't zoomed into other programs;
 //! the filmstrip and the arrows move through the folder.
 //! Keys: Left/Right (or PgUp/PgDn, Backspace/Space), PgUp/PgDn and Up/Down through the pages
-//! of a TIFF, Home/End, +/-, Ctrl+0 fit, Ctrl+1 100 %,
-//! R rotate (Shift+R or Ctrl+L to the left), I info, F11 or F fullscreen, F5 slideshow, Del to
-//! the Recycle Bin, Ctrl+O open, Ctrl+C copy (the file, and the picture for what takes no
-//! files), Alt+Enter its properties, Esc back or close.
+//! of a TIFF, Home/End, +/-, Ctrl+0 fit, Ctrl+1 100 %, R rotate (Shift+R or Ctrl+L to the
+//! left; Ctrl+. and Ctrl+, as in Windows Photo Viewer), I info, F11 or F fullscreen, F5
+//! slideshow, Del to the Recycle Bin, Ctrl+O open, Ctrl+C copy (the file, and the picture for
+//! what takes no files), Alt+Enter its properties, Esc back or close.
 //!
 //! A picture that another program changes, and what comes into its folder or goes, is shown
 //! once the window has the keyboard again.
@@ -869,6 +869,9 @@ impl App {
             0x45 => self.edit(win),                 // E, Ctrl+E
             0x52 => self.rotate(win, shift),        // R, Ctrl+R
             0x4C if ctrl => self.rotate(win, true), // Ctrl+L
+            // Windows Photo Viewer's: Ctrl+. clockwise, Ctrl+, the other way.
+            0xBE if ctrl => self.rotate(win, false),
+            0xBC if ctrl => self.rotate(win, true),
             0x53 if ctrl => self.save_turned(win),  // Ctrl+S
             0x4F if ctrl => self.ask_open(win),     // Ctrl+O
             0x5D => {
