@@ -470,6 +470,9 @@ enum Drag {
     Caret,
 }
 
+/// Where Tab goes on the resize card: width, height, the slants, and its two check boxes.
+const RESIZE_STOPS: usize = 6;
+
 /// A card over the window.
 #[allow(clippy::large_enum_variant)] // there is one
 enum Over {
@@ -3167,6 +3170,12 @@ impl Paint {
                 {
                     let at = Rect::new(x, r.y + 186.0 + i as f32 * 34.0, r.w - 48.0, 30.0);
                     check(ui, at, label, on, (RESIZE, 2 + i));
+                    if self.focus == 4 + i {
+                        // Where Tab is: around the box and its words.
+                        let words = ui.width(label, &st.body);
+                        let w = (28.0 + words + 6.0).min(at.w);
+                        crow_ui::stops::draw(ui.c, Rect::new(at.x - 4.0, at.y, w, at.h));
+                    }
                 }
                 let note = format!("Now {} × {}", img.0, img.1);
                 let n = Rect::new(x, r.bottom() - 50.0, 140.0, 34.0);
@@ -3502,11 +3511,15 @@ impl Paint {
                 if vk == VK_RETURN.0 {
                     self.do_resize(cx.r);
                 } else if vk == VK_TAB.0 {
-                    let by = if cx.mods.shift { 3 } else { 1 };
-                    self.focus = (self.focus + by) % 4;
+                    // The four lines of text, then the two check boxes.
+                    let by = if cx.mods.shift { RESIZE_STOPS - 1 } else { 1 };
+                    self.focus = (self.focus + by) % RESIZE_STOPS;
                     if let Some(f) = self.over.resize_field(self.focus) {
                         f.select_all();
                     }
+                } else if vk == 0x20 && self.focus >= 4 {
+                    let at = (RESIZE, self.focus - 2);
+                    self.click(cx, at);
                 } else {
                     let Some(f) = self.over.resize_field(self.focus) else {
                         return true;
@@ -4091,6 +4104,11 @@ fn snapshot(out: &str, file: Option<&String>) -> crow_win32::Result<()> {
             }
             "resize" => {
                 d.tell(Ev::Picked(C_RESIZE));
+                // CROWSHELL_SNAPSHOT_TABS=n: Tab pressed so many times.
+                let tabs = std::env::var("CROWSHELL_SNAPSHOT_TABS").ok();
+                for _ in 0..tabs.and_then(|t| t.parse().ok()).unwrap_or(0) {
+                    d.tell(Ev::Key(VK_TAB.0));
+                }
             }
             _ => {}
         }
@@ -4462,6 +4480,42 @@ mod tests {
             d.mods.alt = true;
             assert!(!d.tell(Ev::Key(0x45)));
             d.mods.alt = false;
+        });
+    }
+
+    #[test]
+    fn the_resize_cards_check_boxes_are_reached_by_tab() {
+        with(|d| {
+            d.tell(Ev::Picked(C_RESIZE));
+            let _ = d.draw();
+            let keep = |d: &app::Driver<'_, Paint>| match d.app.over {
+                Over::Resize { keep, smooth, .. } => (keep, smooth),
+                _ => panic!("the card is gone"),
+            };
+            // Past the four lines of text to "Keep its proportions": Space turns it off.
+            for _ in 0..4 {
+                d.tell(Ev::Key(VK_TAB.0));
+            }
+            assert_eq!(d.app.focus, 4);
+            assert!(d.tell(Ev::Key(0x20)));
+            d.tell(Ev::Char(' '));
+            assert_eq!(keep(d), (false, true));
+            // Then "Blend pixels", and round to the width again.
+            d.tell(Ev::Key(VK_TAB.0));
+            d.tell(Ev::Key(0x20));
+            assert_eq!(keep(d), (false, false));
+            d.tell(Ev::Key(VK_TAB.0));
+            assert_eq!(d.app.focus, 0);
+            // Shift+Tab goes back to the last check box.
+            d.mods.shift = true;
+            d.tell(Ev::Key(VK_TAB.0));
+            d.mods.shift = false;
+            assert_eq!(d.app.focus, 5);
+            // The proportions are not kept: the height stays as it was.
+            d.tell(Ev::Key(VK_TAB.0));
+            d.type_text("500");
+            d.tell(Ev::Key(VK_RETURN.0));
+            assert_eq!(d.app.img.size(), (500, NEW.1));
         });
     }
 
