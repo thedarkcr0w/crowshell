@@ -148,16 +148,20 @@ pub fn verbs_needing_explorer(path: &Path) -> Vec<String> {
             verbs.push((verb, app));
         }
     }
-    // What the kind of file has by itself, from a program that is no package.
-    let default = crate::sysinfo::reg_string(ROOT, &ext, "").filter(|d| !is_package_id(d));
-    let others = [
-        default.map(|d| format!(r"{d}\Shell")),
-        Some(format!(r"SystemFileAssociations\{ext}\Shell")),
-        Some(r"*\Shell".to_string()),
-    ];
-    let others: Vec<String> = others
+    // What the kind of file has by itself, from programs that are no package.
+    let default = crate::sysinfo::reg_string(ROOT, &ext, "");
+    let perceived = crate::sysinfo::reg_string(ROOT, &ext, "PerceivedType");
+    let choice = |key: &str| {
+        let user = windows::Win32::System::Registry::HKEY_CURRENT_USER;
+        let at =
+            format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\{key}");
+        crate::sysinfo::reg_string(user, &at, "ProgId")
+    };
+    let chosen = [choice("UserChoice"), choice(r"UserChoiceLatest\ProgId")];
+    let mut programs: Vec<String> = chosen.into_iter().flatten().collect();
+    programs.extend(default);
+    let others: Vec<String> = other_shells(&ext, &programs, perceived.as_deref())
         .into_iter()
-        .flatten()
         .flat_map(|k| crate::installed::subkeys(ROOT, &k))
         .collect();
     let mut asked = std::collections::HashMap::new();
@@ -167,6 +171,27 @@ pub fn verbs_needing_explorer(path: &Path) -> Vec<String> {
             .or_insert_with(|| needs_explorer(app))
     };
     drop_verbs(verbs, &others, &mut needs)
+}
+
+/// Where the menu of a file of this kind (`.jpg`) has commands of programs that are no package:
+/// the programs `ids` (the user's choice, the kind's own), the kind itself, its kind of
+/// content (`image`), every file. (Pure; unit tested.)
+/// <https://learn.microsoft.com/en-us/windows/win32/shell/fa-progids>
+/// <https://learn.microsoft.com/en-us/windows/win32/shell/fa-perceivedtypes>
+fn other_shells(ext: &str, ids: &[String], perceived: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = (ids.iter())
+        .filter(|i| !i.is_empty() && !is_package_id(i))
+        .map(|i| format!(r"{i}\Shell"))
+        .collect();
+    out.push(format!(r"{ext}\Shell"));
+    out.push(format!(r"SystemFileAssociations\{ext}\Shell"));
+    if let Some(p) = perceived.filter(|p| !p.is_empty()) {
+        out.push(format!(r"SystemFileAssociations\{p}\Shell"));
+    }
+    out.push(r"*\Shell".into());
+    out.push(r"AllFilesystemObjects\Shell".into());
+    out.dedup();
+    out
 }
 
 /// A programmatic id that a package registered ("AppX5x2fk3..."). (Pure; unit tested.)
@@ -585,6 +610,35 @@ mod tests {
         };
         let out = drop_verbs(verbs, &others, &mut needs);
         assert_eq!(out, ["edit", "share"]);
+    }
+
+    /// A verb a program that is no package offers too stays: the user's choice
+    /// (also an `Applications\x.exe`), the kind of content's (Paint's Edit of every picture), every file's.
+    #[test]
+    fn verbs_of_other_programs_stay() {
+        let ids = [
+            "Applications\\paintdotnet.exe".to_string(),
+            "AppX43hnxtbyyps62jhe9sqpdzxn1790zetc".into(),
+            "jpegfile".into(),
+            String::new(),
+        ];
+        assert_eq!(
+            other_shells(".jpg", &ids, Some("image")),
+            [
+                "Applications\\paintdotnet.exe\\Shell",
+                "jpegfile\\Shell",
+                ".jpg\\Shell",
+                "SystemFileAssociations\\.jpg\\Shell",
+                "SystemFileAssociations\\image\\Shell",
+                "*\\Shell",
+                "AllFilesystemObjects\\Shell",
+            ]
+        );
+        assert_eq!(other_shells(".x", &[], Some("")).len(), 4);
+        // Photos' Edit needs Explorer, but Paint edits every picture: it stays.
+        let verbs = vec![("edit".to_string(), Some("Photos_x!App".to_string()))];
+        let others = ["Edit".to_string()];
+        assert!(drop_verbs(verbs, &others, &mut |_| true).is_empty());
     }
 
     #[test]
