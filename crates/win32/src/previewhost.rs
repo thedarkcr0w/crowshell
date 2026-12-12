@@ -128,8 +128,9 @@ fn load(
     colors: Colors,
     still: &dyn Fn() -> bool,
 ) -> crate::Result<Loaded> {
-    // A file that can't be reached (a share that is gone) is handed to nobody.
-    if std::fs::metadata(path).is_err() || !still() {
+    // A file that can't be reached (a share that is gone) is handed to nobody, nor one from
+    // the internet.
+    if std::fs::metadata(path).is_err() || !may_show(path) || !still() {
         return Err(E_FAIL.into());
     }
     // SAFETY: a class id read from the registry; out of process only.
@@ -160,6 +161,15 @@ fn load(
         p.DoPreview()?;
     }
     Ok(loaded)
+}
+
+/// Whether a handler may be given the file: not one marked as coming from the internet (or a
+/// zone less trusted, `Zone.Identifier`), which Explorer's preview pane has not shown either
+/// since Windows' security update of October 2025: a handler that reads what such a file
+/// links to (a document's pictures on another server) hands that server the user's sign-in
+/// (NTLM).
+fn may_show(path: &Path) -> bool {
+    !crate::fileinfo::from_internet(path)
 }
 
 /// Gives the handler the file: as a stream where it takes one, else as a shell item, else as a
@@ -664,6 +674,23 @@ mod tests {
         assert_eq!(clsid("8a7cae0e-5951-49cb-bf20-ab3fa1e44b01"), None);
         assert_eq!(clsid("{nonsense}"), None);
         assert_eq!(clsid(""), None);
+    }
+
+    /// A file downloaded from the internet is handed to no handler; the same file without
+    /// the mark is.
+    #[test]
+    fn nothing_from_the_internet_is_handed_over() {
+        let dir = std::env::temp_dir().join(format!("crow-preview-mark-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("report.docx");
+        std::fs::write(&f, b"PK").unwrap();
+        assert!(may_show(&f));
+        crate::fileinfo::mark(&f, 3).unwrap();
+        let marked = may_show(&f);
+        crate::fileinfo::mark(&f, 2).unwrap();
+        let trusted = may_show(&f);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!marked && trusted);
     }
 
     #[test]
