@@ -2926,7 +2926,7 @@ impl Model {
         c.fill_rect(Rect::new(0.0, 0.0, SIDEBAR_W, h), SIDEBAR_TINT);
         crow_ui::glass::sheen(c);
         let side = self.side_area(size);
-        c.clip(side, |c| self.draw_sidebar(c));
+        c.clip(side, |c| self.draw_sidebar(c, side));
         self.draw_disk_toggle(c, size);
         self.draw_tabs(c, size);
         if self.preview_shown() {
@@ -3040,11 +3040,15 @@ impl Model {
         c.fill_ellipse(kx, sw.y + 10.0, 7.0, 7.0, TEXT);
     }
 
-    fn draw_sidebar(&self, c: &mut Canvas<'_>) {
+    fn draw_sidebar(&self, c: &mut Canvas<'_>, side: Rect) {
         let as_tree = self.options.tree;
         // In the tree the same folder may be there twice: it is shown where it was opened.
         let shown = self.shown_line();
         for (i, (line, r)) in self.sidebar.iter().zip(self.side_rows()).enumerate() {
+            // An open folder of the tree may have thousands in it.
+            if r.bottom() < side.y || r.y > side.bottom() {
+                continue;
+            }
             match line {
                 SideLine::Header(t) => {
                     if self.hover == Some(Hit::Side(i)) {
