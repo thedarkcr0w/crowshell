@@ -7,7 +7,8 @@
 //! that was typed last, Ctrl+C copies the answer, Ctrl+1 to 6 what kind of
 //! calculator (and Windows' Alt+1 to 5: standard, scientific, graphs, programmer's, dates;
 //! Windows 7's Ctrl+E dates and Ctrl+U units), Ctrl+H the history, Ctrl+M/R/P/Q/L memory (store, recall, add, subtract,
-//! clear; as in Windows 10 each MS keeps a number of its own, and M˅ lists them), F9 the sign. Programmer's: & | ^ ~ < > are and, or, xor, not and the shifts.
+//! clear; as in Windows 10 each MS keeps a number of its own, and M˅ lists them), F9 the sign,
+//! Alt+Up keeps the window on top and Alt+Down no more (the pin in the title bar). Programmer's: & | ^ ~ < > are and, or, xor, not and the shifts.
 //!
 //! ```text
 //! crowshell-calc [standard|scientific|programmer|dates|units|graphs]
@@ -76,6 +77,7 @@ const MEM: u16 = 17;
 const PANE: u16 = 18;
 const MEM_ROW: u16 = 19;
 const MEM_DO: u16 = 20;
+const ON_TOP: Id = (21, 0);
 
 /// So many numbers are kept in memory.
 const MEMORY: usize = 100;
@@ -231,6 +233,8 @@ struct Calc {
     /// The side pane is open, over the keys where the window is narrow.
     show_history: bool,
     pane: Pane,
+    /// Above the other windows, as Windows 10's "Keep on top".
+    on_top: bool,
     history_scroll: f32,
     base: u32,
     word: u32,
@@ -318,6 +322,7 @@ impl Calc {
             history: Vec::new(),
             show_history: false,
             pane: Pane::History,
+            on_top: false,
             history_scroll: 0.0,
             base: 10,
             word: 64,
@@ -696,6 +701,14 @@ impl Calc {
                     self.fresh = !self.field.text.is_empty();
                 }
             }
+        }
+    }
+
+    /// Keeps the window above the others, or no more.
+    fn keep_on_top(&mut self, cx: &Cx<'_>, on: bool) {
+        self.on_top = on;
+        if let Some(w) = cx.win {
+            w.keep_on_top(on);
         }
     }
 
@@ -1545,6 +1558,9 @@ impl Calc {
                 self.pane = Pane::History;
                 self.show_history = !self.show_history;
             }
+            k if (k == VK_UP.0 || k == VK_DOWN.0) && cx.mods.alt && !ctrl => {
+                self.keep_on_top(cx, k == VK_UP.0);
+            }
             0x43 if ctrl => {
                 // Ctrl+C: part of the sum if that is selected, else the answer.
                 let part = self.current().is_some_and(|f| f.has_selection());
@@ -1643,6 +1659,7 @@ impl Calc {
                     _ => self.act(act),
                 }
             }
+            ON_TOP => self.keep_on_top(cx, !self.on_top),
             HISTORY => {
                 self.pane = Pane::History;
                 self.show_history = !self.show_history;
@@ -1766,12 +1783,16 @@ impl App for Calc {
         ui.text(name, &self.fonts.title, t, TEXT);
 
         let wide = w >= WIDE && self.mode.sums();
+        let mut x = w - crow_ui::caption::WIDTH - 40.0;
         if self.mode.sums() && !wide {
-            let x = w - crow_ui::caption::WIDTH - 40.0;
             let b = Rect::new(x, 5.0, 34.0, TITLE_H - 10.0);
             let on = self.show_history && self.pane_shown() == Pane::History;
             ui.icon(b, '\u{E81C}', HISTORY, Kind::Flat(on));
+            x -= 38.0;
         }
+        // Keep on top (Alt+Up, and Alt+Down no more, as Windows' keys are).
+        let b = Rect::new(x, 5.0, 34.0, TITLE_H - 10.0);
+        ui.icon(b, '\u{E718}', ON_TOP, Kind::Flat(self.on_top));
         let side = if wide { HISTORY_W + M } else { 0.0 };
         let area = Rect::new(M, TITLE_H + 4.0, w - 2.0 * M - side, h - TITLE_H - 4.0 - M);
         match self.mode {
@@ -1963,6 +1984,8 @@ fn snapshot(out: &str, c: &mut Calc, r: &Renderer, args: &[String]) -> crow_win3
                 d.app.set_base(16);
             } else if let Some(k) = ["MC", "MR", "M+", "M-", "MS"].iter().position(|m| m == a) {
                 d.app.memory(['C', 'R', '+', '-', 'S'][k]);
+            } else if a == "ontop" {
+                d.app.on_top = true;
             } else if a == "memory" {
                 d.app.pane = Pane::Memory;
                 d.app.show_history = true;
