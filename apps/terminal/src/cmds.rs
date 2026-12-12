@@ -25,6 +25,8 @@ pub enum Cmd {
     Push(Side),
     /// One pane fills the tab, or no longer.
     ZoomPane,
+    /// The pane goes into a tab of its own.
+    PaneToTab,
     NextTab,
     BeforeTab,
     Tab(usize),
@@ -124,6 +126,7 @@ pub fn all(profiles: &[Profile]) -> Vec<(Cmd, String, String)> {
         );
     }
     add(Cmd::ZoomPane, "This pane fills the tab, or no longer", "");
+    add(Cmd::PaneToTab, "Move the pane to a new tab", "");
     add(Cmd::Bigger, "Larger text", "Ctrl++");
     add(Cmd::Smaller, "Smaller text", "Ctrl+-");
     add(Cmd::UsualSize, "Text in its usual size", "Ctrl+0");

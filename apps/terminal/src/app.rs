@@ -885,10 +885,13 @@ impl App {
             (Cmd::SplitSame, '\u{E8C8}', "Duplicate pane"),
             (Cmd::Clear, '\u{E894}', "Clear everything"),
             (Cmd::Export, '\u{E74E}', "Save the text to a file"),
-            (Cmd::ClosePane, '\u{E711}', "Close"),
         ] {
             entries.push(self.item(c, glyph, label));
         }
+        if self.model.tab().is_some_and(|t| t.panes.len() > 1) {
+            entries.push(self.item(Cmd::PaneToTab, '\u{E8A7}', "Move to a new tab"));
+        }
+        entries.push(self.item(Cmd::ClosePane, '\u{E711}', "Close"));
         self.show_menu(win, entries, at);
     }
 
@@ -969,6 +972,13 @@ impl App {
                     t.zoomed = !t.zoomed;
                     self.fit(win);
                 }
+            }
+            Cmd::PaneToTab => {
+                if !self.model.pane_to_tab() {
+                    return false;
+                }
+                self.settle_later(win);
+                self.refresh(win);
             }
             Cmd::NextTab | Cmd::BeforeTab => {
                 let n = self.model.tabs.len();

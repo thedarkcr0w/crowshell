@@ -958,6 +958,42 @@ impl Model {
         }
     }
 
+    /// Takes the active pane out of its tab into a tab of its own after it, with its program;
+    /// false when it is the only one.
+    pub fn pane_to_tab(&mut self) -> bool {
+        let i = self.active;
+        let Some(t) = self.tabs.get_mut(i).filter(|t| t.panes.len() > 1) else {
+            return false;
+        };
+        let id = t.active;
+        let (Some(k), Some(root)) = (
+            t.panes.iter().position(|p| p.id == id),
+            t.root.clone().without(id),
+        ) else {
+            return false;
+        };
+        t.root = root;
+        t.active = t.root.panes()[0];
+        t.zoomed = false;
+        let pane = t.panes.remove(k);
+        let color = pane.profile.and_then(|p| self.profiles.get(p)?.color);
+        self.tabs.insert(
+            i + 1,
+            Tab {
+                root: Node::Leaf(id),
+                active: id,
+                zoomed: false,
+                name: None,
+                color,
+                activity: false,
+                panes: vec![pane],
+            },
+        );
+        self.active = i + 1;
+        self.fit();
+        true
+    }
+
     /// Closes a tab; whether there is none left.
     pub fn close_tab(&mut self, i: usize) -> bool {
         if i < self.tabs.len() {
