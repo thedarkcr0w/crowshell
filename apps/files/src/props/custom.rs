@@ -5,6 +5,9 @@
 //! It is written where Explorer writes it, so that every program shows it: `IconResource` in
 //! `[.ShellClassInfo]` of the folder's `desktop.ini` (what else is there stays). Windows reads
 //! that file only when it is hidden and a system file, in a folder that is read-only.
+//!
+//! The file, and how many icons a file has, are read on a worker: of a folder on a share that
+//! is gone Windows says nothing for 20 s.
 //! <https://learn.microsoft.com/en-us/windows/win32/shell/how-to-customize-folders-with-desktop-ini>
 
 use std::path::{Path, PathBuf};
@@ -15,7 +18,7 @@ use crow_theme::{ACCENT, MUTED, TEXT};
 use crow_ui::kit::{self, Kind as Look, Ui, button};
 use crow_win32::fileinfo::{self, HIDDEN, READ_ONLY, SYSTEM};
 
-use super::{Id as Place, M, News, Props};
+use super::{Id as Place, Jobs, M, News, Props};
 
 const SECTION: &str = ".ShellClassInfo";
 /// An icon of the grid, and the room around it.
@@ -50,8 +53,43 @@ pub struct Custom {
     chosen_picture: Option<(Icon, Option<Image>)>,
     px: u32,
     read: bool,
+    /// The folder's `desktop.ini` is being read, or (`counting`) the icons of `source` counted.
+    loading: bool,
+    counting: bool,
     /// Why the folder's `desktop.ini` can't be read: then it is not written either.
     pub trouble: Option<String>,
+}
+
+/// What the worker read of a folder.
+pub struct Found {
+    had: Option<Icon>,
+    trouble: Option<String>,
+    source: String,
+    count: u32,
+}
+
+/// Reads the folder's `desktop.ini`, and counts the icons in the file of its icon (Windows'
+/// when it has none). Waits for the disk: on a worker.
+fn read_folder(folder: &Path) -> Found {
+    let (had, trouble) = match std::fs::read(ini_of(folder)) {
+        Ok(b) => (
+            icon_in(&decode(&b)).map(|(f, i)| (whole(folder, &f), i)),
+            None,
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
+        Err(e) => (None, Some(format!("Its desktop.ini can't be read: {e}"))),
+    };
+    let source = match &had {
+        Some((f, _)) => f.clone(),
+        None => system_file("imageres.dll"),
+    };
+    let count = crow_win32::icon::count(&source);
+    Found {
+        had,
+        trouble,
+        source,
+        count,
+    }
 }
 
 fn system_file(name: &str) -> String {
@@ -240,38 +278,59 @@ fn set_icon(folder: &Path, icon: Option<&Icon>) -> Result<(), String> {
 }
 
 impl Custom {
-    /// Reads the folder's icon, the first time.
-    pub fn start(&mut self, folder: &Path, px: u32) {
+    /// Reads the folder's icon on a worker, the first time.
+    pub fn start(&mut self, jobs: &Jobs, folder: &Path, px: u32) {
         self.px = px;
         if self.read {
             return;
         }
-        self.read = true;
-        self.had = match std::fs::read(ini_of(folder)) {
-            Ok(b) => icon_in(&decode(&b)).map(|(f, i)| (whole(folder, &f), i)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                self.trouble = Some(format!("Its desktop.ini can't be read: {e}"));
-                None
-            }
-        };
-        self.chosen = self.had.clone();
-        let source = match &self.had {
-            Some((f, _)) => f.clone(),
-            None => system_file("imageres.dll"),
-        };
-        self.look_in(source);
+        (self.read, self.loading) = (true, true);
+        let folder = folder.to_path_buf();
+        jobs.run(move |tell| {
+            tell(News::Folder(Box::new(read_folder(&folder))));
+        });
     }
 
-    fn look_in(&mut self, source: String) {
-        self.count = crow_win32::icon::count(&source);
+    /// What the worker read.
+    pub fn found(&mut self, f: Found) {
+        self.loading = false;
+        (self.had, self.trouble) = (f.had, f.trouble);
+        self.chosen = self.had.clone();
+        if let Some(had) = self.had.clone().filter(|_| f.count == 0) {
+            // Its file can't be read now: not on the window's thread either.
+            self.chosen_picture = Some((had, None));
+        }
+        self.source = f.source;
+        self.counted_now(f.count);
+    }
+
+    /// Shows the icons of another file, counted on a worker.
+    fn look_in(&mut self, jobs: &Jobs, source: String) {
+        self.source = source.clone();
+        self.counting = true;
+        self.counted_now(0);
+        jobs.run(move |tell| {
+            let n = crow_win32::icon::count(&source);
+            tell(News::Icons(source, n));
+        });
+    }
+
+    /// The icons of `source` were counted.
+    pub fn counted(&mut self, source: String, n: u32) {
+        if source == self.source {
+            self.counting = false;
+            self.counted_now(n);
+        }
+    }
+
+    fn counted_now(&mut self, n: u32) {
+        self.count = n;
         self.pictures = Vec::new();
-        self.pictures.resize_with(self.count as usize, || None);
-        self.source = source;
+        self.pictures.resize_with(n as usize, || None);
     }
 
     pub fn dirty(&self) -> bool {
-        self.read && self.trouble.is_none() && self.chosen != self.had
+        self.read && !self.loading && self.trouble.is_none() && self.chosen != self.had
     }
 
     /// Writes what was chosen.
@@ -282,9 +341,9 @@ impl Custom {
     }
 
     /// A file was chosen to take icons from.
-    pub fn chose_file(&mut self, file: Option<String>) {
+    pub fn chose_file(&mut self, jobs: &Jobs, file: Option<String>) {
         if let Some(f) = file {
-            self.look_in(f);
+            self.look_in(jobs, f);
         }
     }
 
@@ -327,6 +386,11 @@ impl Props {
             TEXT,
         );
         y += 26.0;
+        if c.loading {
+            let at = Rect::new(M, y, right - M, 20.0);
+            ui.text("Reading the folder…", &ui.st.body, at, MUTED);
+            return y + 24.0;
+        }
         let card = Rect::new(M, y, right - M, 64.0);
         ui.card(card);
         let pic = Rect::new(card.x + 16.0, y + 16.0, PIC, PIC);
@@ -390,6 +454,7 @@ impl Props {
         y += 40.0;
         let name = Path::new(&c.source).file_name().unwrap_or_default();
         let shown = match c.count {
+            _ if c.counting => format!("Looking at {}…", name.to_string_lossy()),
             0 => format!("{} has no icons", name.to_string_lossy()),
             n => format!("{n} icons in {}", c.source),
         };
@@ -444,8 +509,8 @@ impl Props {
         match id {
             Id::Icon(i) => c.chosen = Some((c.source.clone(), i as i32)),
             Id::Default => c.chosen = None,
-            Id::Windows => c.look_in(system_file("imageres.dll")),
-            Id::Older => c.look_in(system_file("shell32.dll")),
+            Id::Windows => c.look_in(&self.jobs, system_file("imageres.dll")),
+            Id::Older => c.look_in(&self.jobs, system_file("shell32.dll")),
             Id::Other => {
                 self.jobs.run(|tell| {
                     let kinds = [("Icons", "*.ico;*.dll;*.exe;*.icl"), ("All files", "*")];
@@ -526,6 +591,46 @@ mod tests {
         assert_eq!(decode(b"x=1"), "x=1");
     }
 
+    /// The page doesn't wait for the folder: what can't be read says so when it comes, and
+    /// nothing is written then; an icon file that can't be read isn't looked at again.
+    #[test]
+    fn what_comes_late_is_taken_in() {
+        let mut c = Custom {
+            read: true,
+            loading: true,
+            ..Default::default()
+        };
+        assert!(!c.dirty());
+        let far = (r"\\192.0.2.1\x\a.ico".to_string(), 0);
+        c.found(Found {
+            had: Some(far.clone()),
+            trouble: None,
+            source: far.0.clone(),
+            count: 0,
+        });
+        assert!(!c.loading && c.chosen == Some(far.clone()) && !c.dirty());
+        assert!(matches!(&c.chosen_picture, Some((f, None)) if *f == far));
+        c.chosen = None;
+        assert!(c.dirty());
+        let mut c = Custom::default();
+        c.found(Found {
+            had: None,
+            trouble: Some("Its desktop.ini can't be read: gone".into()),
+            source: system_file("imageres.dll"),
+            count: 300,
+        });
+        c.chosen = Some(("x".into(), 1));
+        assert!(!c.dirty());
+        // A count that comes for a file no longer shown is not taken.
+        c.source = "b.dll".into();
+        c.counting = true;
+        c.counted_now(0);
+        c.counted("a.dll".into(), 7);
+        assert!(c.counting && c.count == 0);
+        c.counted("b.dll".into(), 7);
+        assert!(!c.counting && c.count == 7 && c.pictures.len() == 7);
+    }
+
     /// In a folder of the test's own: written, read back, and taken away again.
     #[test]
     fn a_folder_gets_an_icon_and_loses_it() {
@@ -539,9 +644,9 @@ mod tests {
         assert_eq!(a & (HIDDEN | SYSTEM), HIDDEN | SYSTEM);
         assert_ne!(fileinfo::attributes(&dir).unwrap() & READ_ONLY, 0);
         let mut c = Custom::default();
-        c.start(&dir, 32);
+        c.found(read_folder(&dir));
         assert_eq!(c.chosen, Some(icon.clone()));
-        assert!(c.count > 4);
+        assert!(c.count > 4 && !c.dirty());
         // Again over the hidden file, then back to Windows' icon.
         set_icon(&dir, Some(&(icon.0.clone(), 5))).unwrap();
         set_icon(&dir, None).unwrap();

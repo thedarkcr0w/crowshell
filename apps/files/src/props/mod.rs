@@ -106,6 +106,9 @@ enum News {
     Applied(Result<(), String>),
     /// A file to take a folder's icon from was chosen, or none.
     IconFile(Option<String>),
+    /// What a folder's `desktop.ini` says; how many icons a file has.
+    Folder(Box<custom::Found>),
+    Icons(String, u32),
 }
 
 /// Work on other threads, whose results come back to the window's.
@@ -292,7 +295,7 @@ impl Props {
         match self.tabs[i] {
             Tab::Security => self.safety.start(&self.jobs, &path),
             Tab::Details => self.sums.start(&self.jobs, &path),
-            Tab::Customize => self.custom.start(&path, self.small_px),
+            Tab::Customize => self.custom.start(&self.jobs, &path, self.small_px),
             _ => {}
         }
     }
@@ -316,7 +319,9 @@ impl Props {
                         Err(e) => (e, true),
                     });
                 }
-                News::IconFile(f) => self.custom.chose_file(f),
+                News::IconFile(f) => self.custom.chose_file(&self.jobs, f),
+                News::Folder(f) => self.custom.found(*f),
+                News::Icons(source, n) => self.custom.counted(source, n),
                 News::Hashing(n) => self.sums.hashing(n),
                 News::Hashed(r) => {
                     if let Err(e) = &r {
