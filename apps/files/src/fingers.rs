@@ -1384,3 +1384,198 @@ fn ten_thousand_files() {
     h.look(|app, _| assert_eq!(chosen(app), ["sub"]));
     h.end();
 }
+
+/// The folder tree of the sidebar, on a pin of the test's own folder (not saved).
+mod tree {
+    use super::*;
+    use crate::tree::{Fold, Node};
+    use crate::{App, SideLine};
+
+    fn pinned(dir: &std::path::Path) -> Node {
+        Node::top("Pinned", dir)
+    }
+
+    fn node(dir: &std::path::Path, path: &str) -> Node {
+        Node {
+            section: "Pinned",
+            root: dir.to_path_buf(),
+            path: dir.join(path),
+        }
+    }
+
+    /// A click on line `i` of the sidebar: on its chevron, or its name.
+    fn click_line(app: &App, win: Win, i: usize, chevron: bool) {
+        let r = app.model.side_rows()[i];
+        let depth = app.model.twig_at(i).map_or(0, |t| t.depth);
+        let x = match chevron {
+            true => r.x + crate::indent(depth) + 2.0 + crate::tree::CHEVRON_W / 2.0,
+            false => r.x + 80.0,
+        };
+        let d = win.dpi();
+        let at = |x: f32, y: f32| (dpi::to_px(y, d) as isize) << 16 | dpi::to_px(x, d) as isize;
+        let at = at(x, r.y + 12.0);
+        win.post(WM_LBUTTONDOWN, 1, at);
+        win.post(WM_LBUTTONUP, 0, at);
+    }
+
+    fn line(app: &App, n: &Node) -> usize {
+        app.model
+            .line_of(n)
+            .unwrap_or_else(|| panic!("no line {n:?}"))
+    }
+
+    /// The names of the tree's lines after line `i` that are deeper.
+    fn under(app: &App, i: usize) -> Vec<String> {
+        let depth = app.model.twig_at(i).unwrap().depth;
+        let mut out = Vec::new();
+        for l in &app.model.sidebar[i + 1..] {
+            match l {
+                SideLine::Place(p) if p.twig.as_ref().unwrap().depth > depth => {
+                    out.push(p.label.clone())
+                }
+                _ => break,
+            }
+        }
+        out
+    }
+
+    fn with_tree(h: &Hands, expand_open: bool) {
+        let dir = h.dir.clone();
+        h.look(move |app, _| {
+            app.model.pins = vec![dir];
+            app.model.options.tree = true;
+            app.model.options.expand_open = expand_open;
+            app.model.residebar();
+        });
+    }
+
+    #[test]
+    fn folders_open_and_close() {
+        let _com = crow_win32::com::init_ole().unwrap();
+        let h = Hands::new("tree", &["b/", "a/", "a/y/", "a/x/", "a/x/deep/", "c.txt"]);
+        with_tree(&h, false);
+        let dir = h.dir.clone();
+        h.look(move |app, win| {
+            let i = line(app, &pinned(&dir));
+            assert_eq!(app.model.twig_at(i).unwrap().fold, Fold::Closed);
+            assert!(under(app, i).is_empty());
+            click_line(app, win, i, true);
+        });
+        // Read on a thread: folders only, in order; "a" has more in it, "b" not.
+        let dir = h.dir.clone();
+        h.until(move |app| app.model.line_of(&node(&dir, "a")).is_some());
+        let dir = h.dir.clone();
+        h.look(move |app, win| {
+            let i = line(app, &pinned(&dir));
+            assert_eq!(under(app, i), ["a", "b"]);
+            assert_eq!(app.model.twig_at(i).unwrap().fold, Fold::Open);
+            let a = line(app, &node(&dir, "a"));
+            assert_eq!(app.model.twig_at(a).unwrap().fold, Fold::Closed);
+            let b = line(app, &node(&dir, "b"));
+            assert_eq!(app.model.twig_at(b).unwrap().fold, Fold::Leaf);
+            assert_eq!(app.model.cwd, dir, "the chevron opens nothing");
+            // Something dragged here can be dropped on them.
+            let zones = app.model.drop_zones(App::size(win), 96, &[]);
+            assert!(zones.iter().any(|z| z.folder == dir.join("a")));
+            // A click on the name opens the folder; the keys are in the tree now.
+            click_line(app, win, a, false);
+        });
+        let dir = h.dir.clone();
+        h.look(move |app, _| {
+            assert_eq!(app.model.cwd, dir.join("a"));
+            assert!(app.model.tree.keys);
+            assert_eq!(app.model.shown_line(), app.model.line_of(&node(&dir, "a")));
+        });
+        // Right opens it, Down goes to its first folder, which is opened when the keys rest.
+        h.key(VK_RIGHT.0);
+        let dir = h.dir.clone();
+        h.until(move |app| app.model.line_of(&node(&dir, "a\\x")).is_some());
+        let dir = h.dir.clone();
+        h.look(move |app, _| {
+            let a = line(app, &node(&dir, "a"));
+            assert_eq!(under(app, a), ["x", "y"]);
+        });
+        h.key(VK_DOWN.0);
+        let dir = h.dir.clone();
+        h.until(move |app| app.model.cwd == dir.join("a").join("x"));
+        // Down and Up again: where it was, so nothing is opened.
+        h.key(VK_DOWN.0);
+        h.key(VK_UP.0);
+        h.key(VK_RETURN.0);
+        let dir = h.dir.clone();
+        h.look(move |app, _| assert_eq!(app.model.cwd, dir.join("a").join("x")));
+        // Left: to the folder it is in; Left again closes that.
+        h.key(VK_LEFT.0);
+        let dir = h.dir.clone();
+        h.look(move |app, _| {
+            assert_eq!(app.model.tree.cursor, Some(node(&dir, "a")));
+        });
+        h.key(VK_LEFT.0);
+        let dir = h.dir.clone();
+        h.look(move |app, win| {
+            let a = line(app, &node(&dir, "a"));
+            assert!(under(app, a).is_empty());
+            assert_eq!(app.model.twig_at(a).unwrap().fold, Fold::Closed);
+            // A double click opens it again.
+            let r = app.model.side_rows()[a];
+            let d = win.dpi();
+            let at =
+                (dpi::to_px(r.y + 12.0, d) as isize) << 16 | dpi::to_px(r.x + 80.0, d) as isize;
+            win.post(WM_LBUTTONDOWN, 1, at);
+            win.post(WM_LBUTTONUP, 0, at);
+            win.post(WM_LBUTTONDBLCLK, 1, at);
+            win.post(WM_LBUTTONUP, 0, at);
+        });
+        let dir = h.dir.clone();
+        h.until(move |app| app.model.line_of(&node(&dir, "a\\y")).is_some());
+        // A click in the list: the keys go back to it.
+        h.click(row(0));
+        h.look(|app, _| assert!(!app.model.tree.keys));
+        h.key(VK_DOWN.0);
+        let dir = h.dir.clone();
+        h.look(move |app, _| {
+            assert_eq!(app.model.cwd, dir.join("a"), "the tree didn't take it");
+            // The pin closes; what was open in it stays so.
+            let i = line(app, &pinned(&dir));
+            assert!(app.model.toggle_twig(i));
+            assert!(under(app, i).is_empty());
+            assert!(app.model.toggle_twig(i));
+            assert_eq!(under(app, i), ["a", "x", "y", "b"]);
+        });
+        h.end();
+    }
+
+    #[test]
+    fn it_opens_down_to_the_folder_shown() {
+        let _com = crow_win32::com::init_ole().unwrap();
+        let h = Hands::new("follow", &["a/", "a/x/", "a/x/deep/", "b/"]);
+        with_tree(&h, true);
+        // Into a, then x, by the list.
+        h.double_click(row(0));
+        h.double_click(row(0));
+        let dir = h.dir.clone();
+        h.until(move |app| app.model.line_of(&node(&dir, "a\\x\\deep")).is_some());
+        let dir = h.dir.clone();
+        h.look(move |app, _| {
+            assert_eq!(app.model.cwd, dir.join("a").join("x"));
+            assert_eq!(
+                app.model.shown_line(),
+                app.model.line_of(&node(&dir, "a\\x"))
+            );
+            let i = line(app, &pinned(&dir));
+            assert_eq!(under(app, i), ["a", "x", "deep", "b"]);
+            assert!(!app.model.tree.keys, "the list keeps the keys");
+        });
+        // Turned off: the sidebar is as it always was.
+        h.look(|app, _| {
+            app.model.options.tree = false;
+            app.model.residebar();
+            let tree = app.model.sidebar.iter().any(|l| match l {
+                SideLine::Place(p) => p.twig.is_some(),
+                SideLine::Header(_) => false,
+            });
+            assert!(!tree);
+        });
+        h.end();
+    }
+}
