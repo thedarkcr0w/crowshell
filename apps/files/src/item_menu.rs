@@ -7,7 +7,9 @@
 //!
 //! The shell takes a moment to answer (the first time 0.2 s, then 30 ms), so the menu waits
 //! for it, but not long: what comes too late is behind "More options". On the desktop it is
-//! asked in the desktop's helper process ([`crate::aside`]).
+//! asked in the desktop's helper process ([`crate::aside`]), and what is picked is run in one.
+//! It runs what was shown: the menu is built anew for that, and an entry is found again by
+//! what it was, not only its number (`shellmenu::Picked`).
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -16,7 +18,7 @@ use std::time::Duration;
 
 use crow_render::{Pixels, Renderer};
 use crow_ui::menu::{Entry, Picture};
-use crow_win32::shellmenu::{self, Node};
+use crow_win32::shellmenu::{self, Node, Picked};
 use crow_win32::{Hwnd, Win, handlers};
 
 use crate::aside::Aside;
@@ -72,6 +74,8 @@ pub struct Read {
     nodes: Vec<Node>,
     /// Programs that open the file: the label, its id as the command, a picture.
     apps: Vec<Node>,
+    /// Read in the desktop's helper process: what is picked is run in one, too.
+    aside: bool,
 }
 
 #[derive(Default)]
@@ -83,8 +87,9 @@ pub struct ItemMenu {
     wanted: bool,
     /// What the entries shown do.
     paths: Vec<PathBuf>,
-    commands: Vec<u32>,
+    commands: Vec<Picked>,
     apps: Vec<Node>,
+    aside: bool,
 }
 
 /// In this process; on the desktop only its helper does.
@@ -135,7 +140,16 @@ impl ItemMenu {
                     true => Aside::default().items(&paths, read),
                     false => read(&paths),
                 };
-                if tx.send(Read { paths, nodes, apps }).is_ok() {
+                let aside = desktop;
+                if tx
+                    .send(Read {
+                        paths,
+                        nodes,
+                        apps,
+                        aside,
+                    })
+                    .is_ok()
+                {
                     win.post(msg, 0, 0);
                 }
             });
@@ -181,11 +195,12 @@ impl ItemMenu {
     /// for [`Self::open_with`].
     pub fn add(&mut self, r: &Renderer, read: Read, out: &mut Vec<Entry>) {
         self.paths = read.paths;
+        self.aside = read.aside;
         self.commands.clear();
         let mut kept: Vec<Entry> = Vec::new();
         for n in &read.nodes {
             if !ours(n) {
-                kept.extend(self.entry(r, n));
+                kept.extend(self.entry(r, n, &[]));
             }
         }
         tidy(&mut kept);
@@ -227,13 +242,16 @@ impl ItemMenu {
         })
     }
 
-    /// One of the shell's entries.
-    fn entry(&mut self, r: &Renderer, n: &Node) -> Option<Entry> {
+    /// One of the shell's entries, in the submenus called `above`.
+    fn entry(&mut self, r: &Renderer, n: &Node, above: &[String]) -> Option<Entry> {
         if n.separator {
             return Some(Entry::Separator);
         }
+        let mut labels = above.to_vec();
+        labels.push(n.label.clone());
         if !n.sub.is_empty() {
-            let mut entries: Vec<Entry> = n.sub.iter().filter_map(|x| self.entry(r, x)).collect();
+            let entries = n.sub.iter().filter_map(|x| self.entry(r, x, &labels));
+            let mut entries: Vec<Entry> = entries.collect();
             tidy(&mut entries);
             return (!entries.is_empty()).then(|| Entry::Sub {
                 glyph: ' ',
@@ -245,7 +263,11 @@ impl ItemMenu {
         if n.id == 0 {
             return None; // registry submenus' lines are for the desktop's menu
         }
-        self.commands.push(n.id);
+        self.commands.push(Picked {
+            id: n.id,
+            labels,
+            verb: n.verb.clone(),
+        });
         Some(Entry::Rich {
             id: FIRST + self.commands.len() - 1,
             glyph: ' ',
@@ -276,12 +298,21 @@ impl ItemMenu {
                     .map_err(|e| format!("{name} didn't open it: {}", e.message().trim_end()))
             })
         } else if id >= FIRST {
-            let Some(&command) = self.commands.get(id - FIRST) else {
+            let Some(picked) = self.commands.get(id - FIRST).cloned() else {
                 return false;
             };
+            let aside = self.aside;
             Box::new(move || {
-                shellmenu::invoke_tree(Some(owner), &paths, command)
-                    .map_err(|e| format!("That didn't work: {}", e.message().trim_end()))
+                let here = || {
+                    let done = shellmenu::invoke_tree(Some(owner), &paths, &picked);
+                    done.map_err(|e| e.message().trim_end().to_string())
+                };
+                // The desktop keeps what it loads for good: there it is run elsewhere.
+                let done = match aside {
+                    true => Aside::default().invoke(&paths, &picked, owner, here),
+                    false => here(),
+                };
+                done.map_err(|e| format!("That didn't work: {e}"))
             })
         } else {
             return false;
@@ -355,7 +386,17 @@ pub fn snapshot(path: &str, files: &[String]) -> crow_win32::Result<()> {
     let (nodes, apps) = read(&paths);
     let mut m = ItemMenu::default();
     let mut entries = Vec::new();
-    m.add(&r, Read { paths, nodes, apps }, &mut entries);
+    let aside = false;
+    m.add(
+        &r,
+        Read {
+            paths,
+            nodes,
+            apps,
+            aside,
+        },
+        &mut entries,
+    );
     if let Some(apps) = m.open_with(&r, 0) {
         entries.insert(0, apps);
     }

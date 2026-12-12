@@ -7,6 +7,10 @@
 //! there is nothing more to answer. An app's part of the shell that crashes ends that process,
 //! and not the desktop; one that hangs is not waited for longer than [`PATIENCE`].
 //!
+//! What is picked of those menus is run in such a process too ([`Aside::invoke`]), one of its
+//! own, which isn't hurried: a command may show a window and wait for the user. It stays while
+//! what the command started holds it ([`shellmenu::Kept`]), up to [`LINGER`].
+//!
 //! All numbers are `u32`, little endian; a text is its length and UTF-8.
 
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -15,9 +19,10 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
+use crow_win32::Hwnd;
 use crow_win32::files;
 use crow_win32::shell::Bgra;
-use crow_win32::shellmenu::Node;
+use crow_win32::shellmenu::{self, Node, Picked};
 
 pub const HELPER: &str = "--ask-shell";
 /// `CREATE_NO_WINDOW`: no console of its own (debug builds are console programs).
@@ -27,11 +32,14 @@ const NO_WINDOW: u32 = 0x0800_0000;
 /// How long an answer may take. (A film's picture on a drive that has to wake up takes a
 /// while.)
 const PATIENCE: Duration = Duration::from_secs(30);
+/// How long a process that ran a command waits at the most for what it started.
+const LINGER: Duration = Duration::from_secs(60 * 60);
 
 // What is asked.
 const PICTURE: u32 = 1;
 const MENU: u32 = 2;
 const ITEMS: u32 = 3;
+const INVOKE: u32 = 4;
 /// More files than a menu is asked for at once.
 const MAX_PATHS: u32 = 10_000;
 
@@ -52,8 +60,14 @@ pub struct Aside(Option<Process>);
 struct Process {
     to: BufWriter<ChildStdin>,
     from: BufReader<ChildStdout>,
-    /// Told when something is asked (true), and when it is answered.
-    asked: Sender<bool>,
+    /// Told when something is asked, and when it is answered.
+    asked: Sender<Told>,
+}
+
+enum Told {
+    /// To be answered within this time, or for as long as it takes.
+    Asked(Option<Duration>),
+    Answered,
 }
 
 impl Process {
@@ -86,9 +100,13 @@ impl Process {
 
 /// Ends the process when an answer takes too long, which ends the waiting for it. (It ends by
 /// itself when nobody has more to ask: then its input is closed.)
-fn watch(mut child: Child, asked: &Receiver<bool>, patience: Duration) {
-    while let Ok(waits) = asked.recv() {
-        if waits && let Err(RecvTimeoutError::Timeout) = asked.recv_timeout(patience) {
+fn watch(mut child: Child, asked: &Receiver<Told>, patience: Duration) {
+    while let Ok(told) = asked.recv() {
+        let Told::Asked(hurry) = told else { continue };
+        let limit = hurry.map(|h| h.min(patience));
+        if let Some(l) = limit
+            && let Err(RecvTimeoutError::Timeout) = asked.recv_timeout(l)
+        {
             eprintln!("the shell's process doesn't answer");
             let _ = child.kill();
             return;
@@ -103,15 +121,25 @@ impl Aside {
         ask: impl FnOnce(&mut BufWriter<ChildStdin>) -> io::Result<()>,
         answer: impl FnOnce(&mut BufReader<ChildStdout>) -> io::Result<T>,
     ) -> io::Result<Option<T>> {
+        self.ask_within(Some(PATIENCE), ask, answer)
+    }
+
+    /// The same, `patience` (`None`: as long as it takes).
+    fn ask_within<T>(
+        &mut self,
+        patience: Option<Duration>,
+        ask: impl FnOnce(&mut BufWriter<ChildStdin>) -> io::Result<()>,
+        answer: impl FnOnce(&mut BufReader<ChildStdout>) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
         let p = match &mut self.0 {
             Some(p) => p,
             none => none.insert(Process::start()?),
         };
-        let _ = p.asked.send(true);
+        let _ = p.asked.send(Told::Asked(patience));
         let answered = ask(&mut p.to)
             .and_then(|()| p.to.flush())
             .and_then(|()| answer(&mut p.from));
-        let _ = p.asked.send(false);
+        let _ = p.asked.send(Told::Answered);
         match answered {
             Ok(a) => Ok(Some(a)),
             Err(e) => {
@@ -166,10 +194,7 @@ impl Aside {
         let asked = self.ask(
             |to| {
                 put(to, ITEMS)?;
-                put(to, paths.len() as u32)?;
-                paths
-                    .iter()
-                    .try_for_each(|p| put_text(to, &p.to_string_lossy()))
+                put_paths(to, paths)
             },
             |from| Ok((nodes(from, 0)?, nodes(from, 0)?)),
         );
@@ -178,6 +203,42 @@ impl Aside {
             Err(e) => {
                 eprintln!("the shell's process not started: {e}");
                 here(paths)
+            }
+        }
+    }
+
+    /// Runs what was picked of the shell's menu of `paths` (none: of the desktop's,
+    /// [`crate::desk_menu`]): in a process of its own, so that the apps' parts of the shell it
+    /// brings stay out of this one; by `here` where no process can be started. What went
+    /// wrong, in words.
+    pub fn invoke(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        picked: &Picked,
+        owner: Hwnd,
+        here: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let owner = owner.to_param() as u64;
+        let asked = self.ask_within(
+            None,
+            |to| {
+                put(to, INVOKE)?;
+                put_paths(to, paths)?;
+                put_picked(to, picked)?;
+                put(to, owner as u32)?;
+                put(to, (owner >> 32) as u32)
+            },
+            |from| match number(from)? {
+                0 => Ok(Ok(())),
+                _ => Ok(Err(text(from)?)),
+            },
+        );
+        match asked {
+            Ok(Some(done)) => done,
+            Ok(None) => Err("the part of Windows' shell that does it stopped".into()),
+            Err(e) => {
+                eprintln!("the shell's process not started: {e}");
+                here()
             }
         }
     }
@@ -195,7 +256,9 @@ fn look(path: &str, px: u32) -> Look {
 /// `--ask-shell`: answers until nobody asks any more.
 pub fn help() -> io::Result<()> {
     let (mut from, mut to) = (io::stdin().lock(), BufWriter::new(io::stdout().lock()));
-    loop {
+    // Where commands are run: COM for good, and the process kept for what they started.
+    let mut running: Option<(crow_win32::Result<crow_win32::com::Apartment>, _)> = None;
+    let answered = loop {
         match number(&mut from) {
             Ok(PICTURE) => {
                 let px = number(&mut from)?;
@@ -206,23 +269,44 @@ pub fn help() -> io::Result<()> {
             }
             Ok(MENU) => put_nodes(&mut to, &crate::desk_menu::read())?,
             Ok(ITEMS) => {
-                let n = number(&mut from)?;
-                if n > MAX_PATHS {
-                    return Err(bad());
-                }
-                let paths = (0..n)
-                    .map(|_| text(&mut from).map(std::path::PathBuf::from))
-                    .collect::<io::Result<Vec<_>>>()?;
+                let paths = paths(&mut from)?;
                 let (menu, apps) = crate::item_menu::read(&paths);
                 put_nodes(&mut to, &menu)?;
                 put_nodes(&mut to, &apps)?;
             }
-            Ok(_) => return Err(bad()),
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(e) => return Err(e),
+            Ok(INVOKE) => {
+                let paths = paths(&mut from)?;
+                let picked = picked(&mut from)?;
+                let owner = u64::from(number(&mut from)?) | u64::from(number(&mut from)?) << 32;
+                let owner = Hwnd::from_param(owner as usize);
+                if running.is_none() {
+                    let com = crow_win32::com::init_sta();
+                    running = Some((com, shellmenu::Kept::new().ok()));
+                }
+                let done = match paths.is_empty() {
+                    true => shellmenu::invoke_background(owner, &picked),
+                    false => shellmenu::invoke_tree(owner, &paths, &picked),
+                };
+                match done {
+                    Ok(()) => put(&mut to, 0)?,
+                    Err(e) => {
+                        put(&mut to, 1)?;
+                        put_text(&mut to, e.message().trim_end())?;
+                    }
+                }
+            }
+            Ok(_) => break Err(bad()),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break Ok(()),
+            Err(e) => break Err(e),
         }
-        to.flush()?;
+        if let Err(e) = to.flush() {
+            break Err(e);
+        }
+    };
+    if let Some((_com, Some(kept))) = running {
+        kept.wait(LINGER);
     }
+    answered
 }
 
 fn bad() -> io::Error {
@@ -237,6 +321,44 @@ fn number(from: &mut impl Read) -> io::Result<u32> {
 
 fn put(to: &mut impl Write, n: u32) -> io::Result<()> {
     to.write_all(&n.to_le_bytes())
+}
+
+fn put_paths(to: &mut impl Write, paths: &[std::path::PathBuf]) -> io::Result<()> {
+    put(to, paths.len() as u32)?;
+    paths
+        .iter()
+        .try_for_each(|p| put_text(to, &p.to_string_lossy()))
+}
+
+fn paths(from: &mut impl Read) -> io::Result<Vec<std::path::PathBuf>> {
+    let n = number(from)?;
+    if n > MAX_PATHS {
+        return Err(bad());
+    }
+    (0..n)
+        .map(|_| text(from).map(std::path::PathBuf::from))
+        .collect()
+}
+
+fn put_picked(to: &mut impl Write, p: &Picked) -> io::Result<()> {
+    put(to, p.id)?;
+    put(to, p.labels.len() as u32)?;
+    p.labels.iter().try_for_each(|l| put_text(to, l))?;
+    put_text(to, &p.verb)
+}
+
+fn picked(from: &mut impl Read) -> io::Result<Picked> {
+    let id = number(from)?;
+    let n = number(from)?;
+    if n > MAX_DEPTH {
+        return Err(bad());
+    }
+    let labels = (0..n).map(|_| text(from)).collect::<io::Result<_>>()?;
+    Ok(Picked {
+        id,
+        labels,
+        verb: text(from)?,
+    })
 }
 
 fn text(from: &mut impl Read) -> io::Result<String> {
@@ -381,5 +503,31 @@ mod tests {
         let mut from = pipe.as_slice();
         assert_eq!(picture(&mut from).unwrap(), Some(image));
         assert_eq!(picture(&mut from).unwrap(), None);
+    }
+
+    /// What was picked, and of which files, arrives as it was sent; damaged, it is refused.
+    #[test]
+    fn what_is_picked_arrives_as_it_was_sent() {
+        let p = Picked {
+            id: 12,
+            labels: vec!["7-Zip".into(), "Öffnen".into()],
+            verb: "open".into(),
+        };
+        let files = vec![std::path::PathBuf::from(r"C: b\ü.txt"), "x".into()];
+        let mut pipe = Vec::new();
+        put_paths(&mut pipe, &files).unwrap();
+        put_picked(&mut pipe, &p).unwrap();
+        let mut from = pipe.as_slice();
+        assert_eq!(paths(&mut from).unwrap(), files);
+        assert_eq!(picked(&mut from).unwrap(), p);
+        assert!(from.is_empty());
+        for n in 0..pipe.len() {
+            let mut from = &pipe[..n];
+            assert!(paths(&mut from).and_then(|_| picked(&mut from)).is_err());
+        }
+        let mut deep = Vec::new();
+        put(&mut deep, 1).unwrap();
+        put(&mut deep, MAX_DEPTH + 1).unwrap();
+        assert!(picked(&mut deep.as_slice()).is_err());
     }
 }

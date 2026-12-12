@@ -4,14 +4,15 @@
 //! from the shell (`crow_win32::shellmenu::background`).
 //!
 //! The shell's part takes a moment to read, so it is read ahead: when the desktop starts, and
-//! again after each time the menu was opened.
+//! again after each time the menu was opened. It is read, and what is picked of it run, in a
+//! process of its own ([`crate::aside`]); the entry is found there again by what it was.
 
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
 
 use crow_render::{Pixels, Renderer};
 use crow_ui::menu::{Entry, Picture};
-use crow_win32::shellmenu::{self, Node};
+use crow_win32::shellmenu::{Node, Picked};
 use crow_win32::{Hwnd, Win};
 
 use crate::aside::Aside;
@@ -60,7 +61,7 @@ pub struct DeskMenu {
 
 #[derive(Clone)]
 enum Command {
-    Id(u32),
+    Shell(Picked),
     Line(String),
 }
 
@@ -92,7 +93,7 @@ pub struct Now {
 /// In this process: only its helper does ([`crate::aside`]).
 pub fn read() -> Vec<Node> {
     let _com = crow_win32::com::init_sta();
-    let mut v = shellmenu::background()
+    let mut v = crow_win32::shellmenu::background()
         .inspect_err(|e| eprintln!("the desktop's menu: {e}"))
         .unwrap_or_default();
     let named = v.iter().any(|n| n.label == "NVIDIA Control Panel");
@@ -216,13 +217,13 @@ impl DeskMenu {
                 for x in &n.sub {
                     let have = ["NewFolder", "NewLink", ".txt"].contains(&x.verb.as_str());
                     if !have && !(x.separator && fresh.len() <= 2) {
-                        fresh.extend(self.entry(r, x));
+                        fresh.extend(self.entry(r, x, std::slice::from_ref(&n.label)));
                     }
                 }
             } else if !OURS.iter().any(|v| v.eq_ignore_ascii_case(&n.verb)) {
                 let after_line = matches!(out.last(), Some(Entry::Separator));
                 if !(n.separator && after_line) {
-                    out.extend(self.entry(r, n));
+                    out.extend(self.entry(r, n, &[]));
                 }
             }
         }
@@ -257,8 +258,8 @@ impl DeskMenu {
         out
     }
 
-    /// One of the shell's entries.
-    fn entry(&mut self, r: &Renderer, n: &Node) -> Option<Entry> {
+    /// One of the shell's entries, in the submenus called `above`.
+    fn entry(&mut self, r: &Renderer, n: &Node, above: &[String]) -> Option<Entry> {
         if n.separator {
             return Some(Entry::Separator);
         }
@@ -271,8 +272,11 @@ impl DeskMenu {
             let img = r.image_from_pixels(&p, 96.0).ok()?;
             Some(Picture(Rc::new(img)))
         });
+        let mut labels = above.to_vec();
+        labels.push(n.label.clone());
         if !n.sub.is_empty() {
-            let entries: Vec<Entry> = n.sub.iter().filter_map(|x| self.entry(r, x)).collect();
+            let entries = n.sub.iter().filter_map(|x| self.entry(r, x, &labels));
+            let entries: Vec<Entry> = entries.collect();
             return Some(Entry::Sub {
                 glyph: ' ',
                 picture,
@@ -282,7 +286,11 @@ impl DeskMenu {
         }
         let command = match &n.command {
             Some(line) => Command::Line(line.clone()),
-            None if n.id != 0 => Command::Id(n.id),
+            None if n.id != 0 => Command::Shell(Picked {
+                id: n.id,
+                labels,
+                verb: n.verb.clone(),
+            }),
             None => return None,
         };
         self.commands.push(command);
@@ -296,8 +304,9 @@ impl DeskMenu {
         })
     }
 
-    /// Runs the shell's entry `id` on a worker (it may show windows of its own).
-    pub fn run(&self, owner: Hwnd, id: usize) {
+    /// Runs the shell's entry `id` on a worker (it may show windows of its own); `done` is told
+    /// what went wrong.
+    pub fn run(&self, owner: Hwnd, id: usize, done: impl FnOnce(Option<String>) + Send + 'static) {
         let Some(command) = id
             .checked_sub(FIRST)
             .and_then(|i| self.commands.get(i))
@@ -309,17 +318,26 @@ impl DeskMenu {
             .name("desktop-command".into())
             .spawn(move || {
                 let _com = crow_win32::com::init_sta();
+                let words = |e: crow_win32::Error| e.message().trim_end().to_string();
                 let r = match &command {
-                    Command::Id(i) => shellmenu::invoke_background(Some(owner), *i),
-                    Command::Line(l) if l.starts_with("shell:") => crow_win32::shell::open(l),
+                    Command::Shell(p) => {
+                        let here = || {
+                            crow_win32::shellmenu::invoke_background(Some(owner), p).map_err(words)
+                        };
+                        Aside::default().invoke(&[], p, owner, here)
+                    }
+                    Command::Line(l) if l.starts_with("shell:") => {
+                        crow_win32::shell::open(l).map_err(words)
+                    }
                     Command::Line(l) => {
                         let (program, args) = crow_win32::installed::split_command(l);
-                        crow_win32::shell::run(&program, &args)
+                        crow_win32::shell::run(&program, &args).map_err(words)
                     }
                 };
-                if let Err(e) = r {
+                if let Err(e) = &r {
                     eprintln!("the desktop's menu: {e}");
                 }
+                done(r.err().map(|e| format!("That didn't work: {e}")));
             });
         if let Err(e) = spawned {
             eprintln!("the desktop's menu: {e}");
