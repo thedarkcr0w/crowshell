@@ -470,8 +470,13 @@ enum Drag {
     Caret,
 }
 
-/// Where Tab goes on the resize card: width, height, the slants, and its two check boxes.
-const RESIZE_STOPS: usize = 6;
+/// Where Tab goes on the resize card: width, height, the slants, its two check boxes, and
+/// whether the sizes are in percent or pixels ([`RESIZE_BY`]).
+const RESIZE_STOPS: usize = 7;
+/// The stop of "By: Percentage / Pixels".
+const RESIZE_BY: usize = 6;
+/// The order of the stops as they are on the card, top to bottom.
+const RESIZE_ORDER: [usize; RESIZE_STOPS] = [RESIZE_BY, 0, 1, 2, 3, 4, 5];
 
 /// A card over the window.
 #[allow(clippy::large_enum_variant)] // there is one
@@ -486,6 +491,8 @@ enum Over {
         slant: [Field; 2],
         keep: bool,
         smooth: bool,
+        /// The width and height are in percent of what it is now (Windows' "By: Percentage").
+        percent: bool,
     },
 }
 
@@ -638,6 +645,31 @@ fn item(id: usize, glyph: char, label: &str) -> Entry {
 fn side(f: &Field) -> Option<u32> {
     let v = f.text.trim().parse().ok();
     v.filter(|v| (1..=MAX_SIDE).contains(v))
+}
+
+/// How large it becomes, in pixels, by what was typed: pixels, or percent of `now`.
+fn resized_to(w: &Field, h: &Field, percent: bool, now: (u32, u32)) -> Option<(u32, u32)> {
+    if !percent {
+        return side(w).zip(side(h));
+    }
+    let of = |f: &Field, full: u32| {
+        let p: u32 = f.text.trim().parse().ok().filter(|p| *p >= 1)?;
+        let v = (full as f64 * p as f64 / 100.0).round().max(1.0);
+        (v <= MAX_SIDE as f64).then_some(v as u32)
+    };
+    of(w, now.0).zip(of(h, now.1))
+}
+
+/// The number in a size field when it changes from pixels to percent of `full`, or back.
+fn rewritten(f: &Field, full: u32, to_percent: bool) -> Option<String> {
+    let v: f64 = f.text.trim().parse::<u32>().ok()?.into();
+    let full = f64::from(full.max(1));
+    let v = if to_percent {
+        v * 100.0 / full
+    } else {
+        v * full / 100.0
+    };
+    Some((v.round().max(1.0) as u64).to_string())
 }
 
 /// How much it is slanted, as it was typed.
@@ -1819,6 +1851,7 @@ impl Paint {
                     slant: [Field::with("0"), Field::with("0")],
                     keep: true,
                     smooth: true,
+                    percent: false,
                 };
                 self.focus = 0;
             }
@@ -2500,17 +2533,19 @@ impl Paint {
     }
 
     fn do_resize(&mut self, r: &Renderer) {
+        let now = self.resized();
         let Over::Resize {
             w,
             h,
             smooth,
             slant,
+            percent,
             ..
         } = &self.over
         else {
             return;
         };
-        let Some((w, h)) = side(w).zip(side(h)) else {
+        let Some((w, h)) = resized_to(w, h, *percent, now) else {
             return;
         };
         let [Some(across), Some(down)] = [degrees(&slant[0]), degrees(&slant[1])] else {
@@ -2524,7 +2559,6 @@ impl Paint {
             return;
         }
         let smooth = *smooth;
-        let now = self.resized();
         self.over = Over::None;
         if (w, h) == now && across == 0.0 && down == 0.0 {
             return;
@@ -2572,7 +2606,13 @@ impl Paint {
     /// One of the size fields changed: the other follows.
     fn proportion(&mut self) {
         let (iw, ih) = self.resized();
-        if let Over::Resize { w, h, keep, .. } = &mut self.over
+        if let Over::Resize {
+            w,
+            h,
+            keep,
+            percent,
+            ..
+        } = &mut self.over
             && *keep
             && self.focus < 2
         {
@@ -2581,8 +2621,28 @@ impl Paint {
             } else {
                 (h, w, iw as f32 / ih as f32)
             };
+            // In percent both are the same.
+            let k = if *percent { 1.0 } else { k };
             if let Ok(v) = from.text.trim().parse::<u32>() {
                 to.set(&((v as f32 * k).round().max(1.0) as u32).to_string());
+            }
+        }
+    }
+
+    /// The resize card's sizes are in percent, or in pixels: what is typed is turned into
+    /// the other.
+    fn resize_by(&mut self, to_percent: bool) {
+        let (iw, ih) = self.resized();
+        let Over::Resize { w, h, percent, .. } = &mut self.over else {
+            return;
+        };
+        if *percent == to_percent {
+            return;
+        }
+        *percent = to_percent;
+        for (f, full) in [(w, iw), (h, ih)] {
+            if let Some(t) = rewritten(f, full, to_percent) {
+                f.set(&t);
             }
         }
     }
@@ -3126,11 +3186,12 @@ impl Paint {
                 slant,
                 keep,
                 smooth,
+                percent,
             } => {
                 let (ww, wh) = ui.size();
                 ui.c.fill_rect(Rect::new(0.0, 0.0, ww, wh), Color::rgba(0, 0, 0, 0.4));
                 ui.hit(Rect::new(0.0, 0.0, ww, wh), SCRIM);
-                let r = Rect::new((ww - 360.0) / 2.0, (wh - 336.0) * 0.42, 360.0, 336.0);
+                let r = Rect::new((ww - 360.0) / 2.0, (wh - 372.0) * 0.42, 360.0, 372.0);
                 card(ui, r);
                 let x = r.x + 24.0;
                 let t = Rect::new(x, r.y + 16.0, 300.0, 28.0);
@@ -3140,14 +3201,35 @@ impl Paint {
                     "Resize the picture"
                 };
                 ui.text(title, &st.heading, t, TEXT);
-                let ok = side(fw).is_some()
-                    && side(fh).is_some()
-                    && slant.iter().all(|f| degrees(f).is_some());
+                let to = resized_to(fw, fh, *percent, img);
+                let ok = to.is_some() && slant.iter().all(|f| degrees(f).is_some());
+                // By: Percentage or Pixels, as in Windows' Paint.
+                let by = Rect::new(x, r.y + 52.0, 30.0, 30.0);
+                ui.text("By", &st.body, by, MUTED);
+                let mut bx = by.right() + 6.0;
+                for (i, label) in ["Percentage", "Pixels"].into_iter().enumerate() {
+                    let on = *percent == (i == 0);
+                    let at = Rect::new(bx, by.y, 28.0 + ui.width(label, &st.body) + 6.0, 30.0);
+                    radio(ui, at, label, on, (RESIZE, 4 + i));
+                    if on && self.focus == RESIZE_BY {
+                        crow_ui::stops::draw(ui.c, Rect::new(at.x - 4.0, at.y, at.w, at.h));
+                    }
+                    bx = at.right() + 14.0;
+                }
                 let half = (r.w - 60.0) / 2.0;
                 let [across, down] = slant;
+                // In percent, what that is in pixels.
+                let (wl, hl) = match (*percent, to) {
+                    (false, _) => ("Width".to_string(), "Height".to_string()),
+                    (true, Some((w, h))) => (
+                        format!("Width, %  ·  {w} px"),
+                        format!("Height, %  ·  {h} px"),
+                    ),
+                    (true, None) => ("Width, %".to_string(), "Height, %".to_string()),
+                };
                 for (i, (f, label)) in [
-                    (fw, "Width"),
-                    (fh, "Height"),
+                    (fw, wl.as_str()),
+                    (fh, hl.as_str()),
                     (across, "Slant across (degrees)"),
                     (down, "Slant down (degrees)"),
                 ]
@@ -3155,7 +3237,7 @@ impl Paint {
                 .enumerate()
                 {
                     let fx = x + (i % 2) as f32 * (half + 12.0);
-                    let fy = r.y + 52.0 + (i / 2) as f32 * 64.0;
+                    let fy = r.y + 88.0 + (i / 2) as f32 * 64.0;
                     let l = Rect::new(fx, fy, half, 20.0);
                     ui.text(label, &st.small, l, MUTED);
                     let at = Rect::new(fx, fy + 22.0, half, 34.0);
@@ -3168,7 +3250,7 @@ impl Paint {
                 .into_iter()
                 .enumerate()
                 {
-                    let at = Rect::new(x, r.y + 186.0 + i as f32 * 34.0, r.w - 48.0, 30.0);
+                    let at = Rect::new(x, r.y + 222.0 + i as f32 * 34.0, r.w - 48.0, 30.0);
                     check(ui, at, label, on, (RESIZE, 2 + i));
                     if self.focus == 4 + i {
                         // Where Tab is: around the box and its words.
@@ -3247,6 +3329,10 @@ impl Paint {
             (ZOOM_BTN, _) => self.zoom_to(1.0, None),
             (RESIZE, 0) => self.do_resize(cx.r),
             (RESIZE, 1) => self.over = Over::None,
+            (RESIZE, i @ (4 | 5)) => {
+                self.resize_by(i == 4);
+                self.focus = RESIZE_BY;
+            }
             (RESIZE, i) => {
                 if let Over::Resize { keep, smooth, .. } = &mut self.over {
                     let b = if i == 2 { keep } else { smooth };
@@ -3511,11 +3597,23 @@ impl Paint {
                 if vk == VK_RETURN.0 {
                     self.do_resize(cx.r);
                 } else if vk == VK_TAB.0 {
-                    // The four lines of text, then the two check boxes.
+                    // Percentage or pixels, the four lines of text, then the two check boxes.
                     let by = if cx.mods.shift { RESIZE_STOPS - 1 } else { 1 };
-                    self.focus = (self.focus + by) % RESIZE_STOPS;
+                    let now = RESIZE_ORDER.iter().position(|s| *s == self.focus);
+                    self.focus = RESIZE_ORDER[(now.unwrap_or(0) + by) % RESIZE_STOPS];
                     if let Some(f) = self.over.resize_field(self.focus) {
                         f.select_all();
+                    }
+                } else if self.focus == RESIZE_BY {
+                    // Space goes to the other; the arrows to the one they point at.
+                    let Over::Resize { percent, .. } = self.over else {
+                        return true;
+                    };
+                    match vk {
+                        0x20 => self.resize_by(!percent),
+                        k if k == VK_LEFT.0 || k == VK_UP.0 => self.resize_by(true),
+                        k if k == VK_RIGHT.0 || k == VK_DOWN.0 => self.resize_by(false),
+                        _ => {}
                     }
                 } else if vk == 0x20 && self.focus >= 4 {
                     let at = (RESIZE, self.focus - 2);
@@ -3680,6 +3778,22 @@ fn slider(ui: &mut Ui<'_, '_>, r: Rect, t: f32, id: Id) {
     let k = if ui.hot(id) { 7.0 } else { 6.0 };
     ui.c.fill_ellipse(x, y, k, k, white(0.95));
     ui.hit(r.inset(-8.0, 0.0), id);
+}
+
+/// One of a few choices, as a round button and its words.
+fn radio(ui: &mut Ui<'_, '_>, r: Rect, label: &str, on: bool, id: Id) {
+    let st = ui.st;
+    ui.hit(r, id);
+    let (cx, cy) = (r.x + 9.0, r.y + 15.0);
+    if on {
+        ui.c.fill_ellipse(cx, cy, 9.0, 9.0, ACCENT);
+        ui.c.fill_ellipse(cx, cy, 4.0, 4.0, TEXT);
+    } else {
+        let a = if ui.hot(id) { 0.6 } else { 0.35 };
+        ui.c.stroke_ellipse(cx, cy, 8.5, 8.5, Color::rgba(255, 255, 255, a), 1.0);
+    }
+    let t = Rect::new(r.x + 28.0, r.y, r.w - 28.0, r.h);
+    ui.text(label, &st.body, t, TEXT);
 }
 
 fn check(ui: &mut Ui<'_, '_>, r: Rect, label: &str, on: bool, id: Id) {
@@ -4120,8 +4234,12 @@ fn snapshot(out: &str, file: Option<&String>) -> crow_win32::Result<()> {
             "colors" => {
                 d.click(EDIT);
             }
-            "resize" => {
+            "resize" | "resize-percent" => {
                 d.tell(Ev::Picked(C_RESIZE));
+                if demo == "resize-percent" {
+                    let _ = d.draw();
+                    d.click((RESIZE, 4));
+                }
                 // CROWSHELL_SNAPSHOT_TABS=n: Tab pressed so many times.
                 let tabs = std::env::var("CROWSHELL_SNAPSHOT_TABS").ok();
                 for _ in 0..tabs.and_then(|t| t.parse().ok()).unwrap_or(0) {
@@ -4547,19 +4665,78 @@ mod tests {
             d.tell(Ev::Key(VK_TAB.0));
             d.tell(Ev::Key(0x20));
             assert_eq!(keep(d), (false, false));
+            // Then "By: Percentage / Pixels" at the top, and round to the width again.
+            d.tell(Ev::Key(VK_TAB.0));
+            assert_eq!(d.app.focus, RESIZE_BY);
             d.tell(Ev::Key(VK_TAB.0));
             assert_eq!(d.app.focus, 0);
-            // Shift+Tab goes back to the last check box.
+            // Shift+Tab goes back through them.
             d.mods.shift = true;
+            d.tell(Ev::Key(VK_TAB.0));
+            assert_eq!(d.app.focus, RESIZE_BY);
             d.tell(Ev::Key(VK_TAB.0));
             d.mods.shift = false;
             assert_eq!(d.app.focus, 5);
             // The proportions are not kept: the height stays as it was.
-            d.tell(Ev::Key(VK_TAB.0));
+            for _ in 0..2 {
+                d.tell(Ev::Key(VK_TAB.0));
+            }
             d.type_text("500");
             d.tell(Ev::Key(VK_RETURN.0));
             assert_eq!(d.app.img.size(), (500, NEW.1));
         });
+    }
+
+    #[test]
+    fn the_picture_is_resized_by_percent() {
+        with(|d| {
+            d.tell(Ev::Picked(C_RESIZE));
+            let _ = d.draw();
+            let sizes = |d: &app::Driver<'_, Paint>| match &d.app.over {
+                Over::Resize { w, h, percent, .. } => (w.text.clone(), h.text.clone(), *percent),
+                _ => panic!("the card is gone"),
+            };
+            assert_eq!(sizes(d), ("1000".into(), "600".into(), false));
+            // Shift+Tab from the width to "By", and the Left arrow: Percentage.
+            d.mods.shift = true;
+            d.tell(Ev::Key(VK_TAB.0));
+            d.mods.shift = false;
+            assert_eq!(d.app.focus, RESIZE_BY);
+            d.tell(Ev::Key(VK_LEFT.0));
+            assert_eq!(sizes(d), ("100".into(), "100".into(), true));
+            // Half as wide; the height follows, in percent too.
+            d.tell(Ev::Key(VK_TAB.0));
+            d.type_text("50");
+            assert_eq!(sizes(d), ("50".into(), "50".into(), true));
+            let _ = d.draw();
+            d.tell(Ev::Key(VK_RETURN.0));
+            assert_eq!(d.app.img.size(), (500, 300));
+            ctrl(d, 'Z');
+            assert_eq!(d.app.img.size(), NEW);
+            // Clicked: Percentage, then back to Pixels, with what was typed turned into pixels.
+            d.tell(Ev::Picked(C_RESIZE));
+            let _ = d.draw();
+            d.click((RESIZE, 4));
+            d.tell(Ev::Key(VK_TAB.0));
+            d.type_text("150");
+            d.click((RESIZE, 5));
+            assert_eq!(sizes(d), ("1500".into(), "900".into(), false));
+            d.tell(Ev::Key(VK_ESCAPE.0));
+        });
+        // Too large, nothing, or not a number: no size.
+        let f = |t: &str| Field::with(t);
+        assert_eq!(
+            resized_to(&f("10"), &f("200"), true, (101, 3)),
+            Some((10, 6))
+        );
+        assert_eq!(resized_to(&f("0"), &f("50"), true, (100, 100)), None);
+        assert_eq!(resized_to(&f("x"), &f("50"), true, (100, 100)), None);
+        assert_eq!(resized_to(&f("2000"), &f("1"), true, (10_000, 10)), None);
+        assert_eq!(resized_to(&f("1"), &f("1"), true, (10, 10)), Some((1, 1)));
+        assert_eq!(rewritten(&f("333"), 1000, true).as_deref(), Some("33"));
+        assert_eq!(rewritten(&f("1"), 1000, true).as_deref(), Some("1"));
+        assert_eq!(rewritten(&f("50"), 7, false).as_deref(), Some("4"));
+        assert_eq!(rewritten(&f(""), 7, false), None);
     }
 
     #[test]
