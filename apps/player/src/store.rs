@@ -107,7 +107,9 @@ impl Store {
     pub fn save(&self) {
         let Some(h) = library::home() else { return };
         let _ = std::fs::create_dir_all(&h);
-        if let Err(e) = std::fs::write(h.join("player.ini"), self.to_text()) {
+        if let Err(e) =
+            crow_win32::saving::whole_with(&h.join("player.ini"), self.to_text().as_bytes())
+        {
             eprintln!("settings not kept: {e}");
         }
     }
@@ -148,7 +150,9 @@ impl Positions {
     fn save(&self) {
         let Some(h) = library::home() else { return };
         let _ = std::fs::create_dir_all(&h);
-        if let Err(e) = std::fs::write(h.join("positions"), self.to_text()) {
+        if let Err(e) =
+            crow_win32::saving::whole_with(&h.join("positions"), self.to_text().as_bytes())
+        {
             eprintln!("positions not kept: {e}");
         }
     }
@@ -182,6 +186,9 @@ impl Positions {
 #[derive(Default)]
 pub struct Plays {
     all: HashMap<PathBuf, (u32, u64)>,
+    /// The file is there but could not be read (another program had it, say): it is not
+    /// written over with only what was heard since.
+    unread: bool,
 }
 
 impl Plays {
@@ -193,6 +200,7 @@ impl Plays {
         };
         Self {
             all: text.lines().filter_map(line).collect(),
+            unread: false,
         }
     }
 
@@ -206,9 +214,23 @@ impl Plays {
 
     pub fn load() -> Self {
         library::home()
-            .and_then(|h| std::fs::read_to_string(h.join("plays")).ok())
-            .map(|t| Self::parse(&t))
+            .map(|h| Self::load_from(&h.join("plays")))
             .unwrap_or_default()
+    }
+
+    /// A letter that is damaged loses its line, not the others.
+    fn load_from(f: &Path) -> Self {
+        match std::fs::read(f) {
+            Ok(b) => Self::parse(&String::from_utf8_lossy(&b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => {
+                eprintln!("plays not read: {e}");
+                Self {
+                    unread: true,
+                    ..Self::default()
+                }
+            }
+        }
     }
 
     pub fn save(&self) {
@@ -217,8 +239,14 @@ impl Plays {
             return;
         };
         let _ = std::fs::create_dir_all(&h);
-        let text = self.to_text();
-        if let Err(e) = crow_win32::saving::over_with(&h.join("plays"), text.as_bytes()) {
+        self.save_to(&h.join("plays"));
+    }
+
+    fn save_to(&self, f: &Path) {
+        if self.unread {
+            return;
+        }
+        if let Err(e) = crow_win32::saving::whole_with(f, self.to_text().as_bytes()) {
             eprintln!("plays not kept: {e}");
         }
     }
@@ -243,6 +271,34 @@ impl Plays {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Months of counts are not lost to a file that can't be read for a moment, nor to one
+    /// damaged letter.
+    #[test]
+    fn counts_are_not_lost() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("crow-plays-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("plays");
+        let mut b = b"7\t100\tC:\\a.mp3\n2\t50\tC:\\b\xC3".to_vec();
+        b.extend(b"\n3\t60\tC:\\c.mp3\n");
+        std::fs::write(&f, &b).unwrap();
+        let p = Plays::load_from(&f);
+        assert_eq!(p.of(Path::new(r"C:\a.mp3")), (7, 100));
+        assert_eq!(p.of(Path::new(r"C:\c.mp3")), (3, 60));
+        // Held by another program.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&f)
+            .unwrap();
+        let mut p = Plays::load_from(&f);
+        drop(held);
+        p.heard(Path::new(r"C:\new.mp3"), 200);
+        p.save_to(&f);
+        assert_eq!(std::fs::read(&f).unwrap(), b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn counts_what_was_heard() {
