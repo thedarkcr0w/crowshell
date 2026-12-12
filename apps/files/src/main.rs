@@ -132,6 +132,7 @@ mod stamped;
 mod strip;
 mod thumbs;
 mod transfer;
+mod tree;
 mod typed;
 mod worker;
 
@@ -210,6 +211,8 @@ const LINK: u32 = WM_APP + 24;
 const PLACE_READY: u32 = WM_APP + 25;
 /// Where what was typed into the path bar leads was found out on a thread.
 const GOTO_READY: u32 = WM_APP + 26;
+/// The tree in the sidebar read a folder ([`tree`]).
+const TREE_READY: u32 = WM_APP + 27;
 static EJECTED_NOTE: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
 
 /// Says what went wrong on a worker, in the window [`EJECTED`] is posted to next.
@@ -389,6 +392,11 @@ const COLS_Y: f32 = BAR_Y + BAR_H + 14.0;
 const COLS_H: f32 = 30.0;
 const STATUS_H: f32 = 36.0;
 const SIDE_ROW: f32 = 34.0;
+
+/// How far a folder in the sidebar's tree is moved in, at its depth.
+fn indent(depth: u8) -> f32 {
+    depth.min(7) as f32 * 12.0
+}
 const ICON: f32 = 20.0;
 const SEARCH_W: f32 = 230.0;
 const TILE_GAP: f32 = 6.0;
@@ -497,6 +505,10 @@ struct Place {
     path: PathBuf,
     /// (free, total) bytes for drives.
     space: Option<(u64, u64)>,
+    /// Where it is in the tree, while the sidebar is one ([`tree`]).
+    twig: Option<tree::Twig>,
+    /// A hidden folder in the tree.
+    hidden: bool,
 }
 
 enum SideLine {
@@ -630,6 +642,8 @@ struct Model {
     pins: Vec<PathBuf>,
     /// How far the sidebar is scrolled (it scrolls when its places don't fit).
     side_scroll: f32,
+    /// The sidebar as a tree of folders, when it is one.
+    tree: tree::Tree,
     /// Desktop mode: wallpaper and icons only (`desktop.rs`).
     desktop: bool,
     /// The wallpaper, covering the window, in desktop mode.
@@ -825,6 +839,7 @@ impl Model {
             deep: None,
             pins: pins::load(),
             side_scroll: 0.0,
+            tree: Default::default(),
             desktop: false,
             wall: None,
             over_wallpaper: false,
@@ -875,6 +890,8 @@ impl Model {
                     label: label.into(),
                     path: p.into(),
                     space: None,
+                    twig: None,
+                    hidden: false,
                 }));
             }
         }
@@ -885,6 +902,8 @@ impl Model {
                 label: "Recent".into(),
                 path: RECENT.into(),
                 space: None,
+                twig: None,
+                hidden: false,
             }),
         );
         s.push(SideLine::Place(Place {
@@ -892,6 +911,8 @@ impl Model {
             label: "Recycle Bin".into(),
             path: RECYCLE_BIN.into(),
             space: None,
+            twig: None,
+            hidden: false,
         }));
         if !self.pins.is_empty() {
             s.push(SideLine::Header("Pinned"));
@@ -901,6 +922,8 @@ impl Model {
                     label: folder_label(p),
                     path: p.clone(),
                     space: None,
+                    twig: None,
+                    hidden: false,
                 }));
             }
         }
@@ -913,6 +936,8 @@ impl Model {
                     path: g.place(),
                     label: g.name,
                     space: None,
+                    twig: None,
+                    hidden: false,
                 }));
             }
         }
@@ -932,6 +957,8 @@ impl Model {
                 label,
                 path: PathBuf::from(&d.root),
                 space: d.free.zip(d.total),
+                twig: None,
+                hidden: false,
             }));
         }
         for p in &self.phones {
@@ -940,6 +967,8 @@ impl Model {
                 label: p.clone(),
                 path: phone::place(p),
                 space: None,
+                twig: None,
+                hidden: false,
             }));
         }
         for d in &self.offline {
@@ -949,10 +978,55 @@ impl Model {
                 label: format!("{name} ({}) not connected", d.letter),
                 path: PathBuf::from(format!("{}\\", d.letter)),
                 space: None,
+                twig: None,
+                hidden: false,
             }));
+        }
+        if self.options.tree && !self.desktop {
+            s = self.with_tree(s);
         }
         self.sidebar = s;
         self.side_scroll = 0.0;
+    }
+
+    /// The sidebar as a tree: its places open to show the folders in them.
+    fn with_tree(&self, lines: Vec<SideLine>) -> Vec<SideLine> {
+        let mut out = Vec::with_capacity(lines.len());
+        let mut section = "";
+        for line in lines {
+            let mut p = match line {
+                SideLine::Header(h) => {
+                    section = h;
+                    out.push(line);
+                    continue;
+                }
+                SideLine::Place(p) => p,
+            };
+            let node = tree::Node::top(section, &p.path);
+            // (Without looking at the disk: one far away may keep the window waiting.)
+            let at = &p.path;
+            let opens = !(is_recycle_bin(at) || is_recent(at) || is_options(at))
+                && !pc::holds_places(at)
+                && groups::name_of(at).is_none()
+                && !phone::is_phone(at)
+                && !at.ancestors().any(archive::is_archive)
+                && self.offline_at(at).is_none();
+            let more = if opens { None } else { Some(false) };
+            p.twig = Some(self.twig(node.clone(), 0, more));
+            out.push(SideLine::Place(p));
+            if opens {
+                self.grow(&mut out, &node, 1);
+            }
+        }
+        out
+    }
+
+    /// The folder of line `i` of the sidebar.
+    fn place_path(&self, i: usize) -> Option<&PathBuf> {
+        match self.sidebar.get(i)? {
+            SideLine::Place(p) => Some(&p.path),
+            SideLine::Header(_) => None,
+        }
     }
 
     /// Drives came or went. Says whether the folder shown was on one that is gone.
@@ -994,6 +1068,7 @@ impl Model {
 
     /// Reads everything again, also what is only read when one asks for it.
     fn refresh(&mut self) {
+        self.tree.again();
         match self.on_phone() || pc::is_server(&self.cwd) {
             true => self.open_dir(self.cwd.clone(), false),
             false => self.reload(),
@@ -1365,6 +1440,7 @@ impl Model {
         let mut s = crow_config::Settings::load();
         s.files_show_hidden = !self.show_hidden;
         self.show_hidden = s.files_show_hidden;
+        self.tree.again();
         let saved = s.save();
         self.reload();
         self.note = Some(match saved {
@@ -1455,9 +1531,15 @@ impl Model {
         if i == options::SWITCHES.len() {
             return self.toggle_hidden();
         }
+        let tree = (self.options.tree, self.options.expand_open);
         if let Some(b) = self.options.switch(i) {
             *b = !*b;
             self.save_options();
+        }
+        if tree != (self.options.tree, self.options.expand_open) {
+            self.tree.unfollow();
+            self.tree.keys &= self.options.tree;
+            self.residebar();
         }
     }
 
@@ -1486,6 +1568,8 @@ impl Model {
     }
 
     fn reload(&mut self) {
+        // A folder made or renamed here is in the tree too.
+        self.tree.fresh(&self.cwd);
         if self.deep.is_some() {
             return; // the entries are search results, not the folder's listing
         }
@@ -2957,6 +3041,9 @@ impl Model {
     }
 
     fn draw_sidebar(&self, c: &mut Canvas<'_>) {
+        let as_tree = self.options.tree;
+        // In the tree the same folder may be there twice: it is shown where it was opened.
+        let shown = self.shown_line();
         for (i, (line, r)) in self.sidebar.iter().zip(self.side_rows()).enumerate() {
             match line {
                 SideLine::Header(t) => {
@@ -2972,7 +3059,10 @@ impl Model {
                     );
                 }
                 SideLine::Place(p) => {
-                    let active = self.cwd == p.path;
+                    let active = match as_tree {
+                        true => shown == Some(i),
+                        false => self.cwd == p.path,
+                    };
                     let row = Rect::new(r.x, r.y + 1.0, r.w, SIDE_ROW - 2.0);
                     if active {
                         c.fill_round_rect(row, 8.0, CARD_HOVER);
@@ -2988,20 +3078,45 @@ impl Model {
                         c.fill_round_rect(row, 8.0, ACCENT.with_alpha(0.25));
                         c.stroke_round_rect(row.inset(0.75, 0.75), 7.25, ACCENT, 1.5);
                     }
+                    // In the tree: moved in by its depth, after its chevron.
+                    let mut shift = 0.0;
+                    if let Some(t) = &p.twig {
+                        let x = row.x + indent(t.depth) + 2.0;
+                        shift = indent(t.depth) + tree::CHEVRON_W + 2.0;
+                        let chevron = match t.fold {
+                            tree::Fold::Leaf => None,
+                            tree::Fold::Closed => Some('\u{E76C}'),
+                            tree::Fold::Open => Some('\u{E70D}'),
+                        };
+                        if let Some(g) = chevron {
+                            c.text(
+                                &utf16(&g.to_string()),
+                                &self.st.glyph_small,
+                                Rect::new(x, row.y, tree::CHEVRON_W, row.h),
+                                MUTED,
+                            );
+                        }
+                        let keys = self.tree.keys && self.tree.cursor.as_ref() == Some(&t.node);
+                        if keys {
+                            c.stroke_round_rect(row.inset(0.5, 0.5), 7.5, MUTED, 1.0);
+                        }
+                    }
+                    let ink = if p.hidden { MUTED } else { TEXT };
                     c.text(
                         &utf16(&p.glyph.to_string()),
                         &self.st.glyph,
-                        Rect::new(row.x + 8.0, row.y, 22.0, row.h),
-                        TEXT,
+                        Rect::new(row.x + 8.0 + shift, row.y, 22.0, row.h),
+                        ink,
                     );
                     c.text(
                         &utf16(&p.label),
                         &self.st.side,
-                        Rect::new(row.x + 38.0, row.y, row.w - 44.0, row.h),
-                        TEXT,
+                        Rect::new(row.x + 38.0 + shift, row.y, row.w - 44.0 - shift, row.h),
+                        ink,
                     );
                     if let Some((free, total)) = p.space {
-                        let bar = Rect::new(row.x + 38.0, row.y + row.h + 1.0, row.w - 52.0, 4.0);
+                        let (x, w) = (row.x + 38.0 + shift, row.w - 52.0 - shift);
+                        let bar = Rect::new(x, row.y + row.h + 1.0, w, 4.0);
                         let used = 1.0 - free as f32 / total.max(1) as f32;
                         c.fill_round_rect(bar, 2.0, BORDER);
                         c.fill_round_rect(
@@ -4364,6 +4479,7 @@ impl App {
         self.read_archive(win);
         self.read_phone(win);
         self.read_place(win);
+        self.read_tree(win);
         if self.model.icons_off {
             // Of one that isn't seen the name isn't changed.
             self.model.rename = None;
@@ -4527,10 +4643,26 @@ impl App {
         }
     }
 
+    /// A place of the sidebar is opened (one that is not connected is connected first).
+    fn open_side(&mut self, win: Win, i: usize) {
+        let Some(path) = self.model.place_path(i).cloned() else {
+            return;
+        };
+        if let Some(d) = self.model.offline_at(&path).cloned() {
+            let t = format!("Connecting {} to {}…", d.letter, d.folder);
+            self.model.note = Some((t, false));
+            self.read_drives(win, Some(d));
+            win.invalidate();
+        } else {
+            self.navigate(win, |m| m.open_dir(path, true));
+        }
+    }
+
     fn navigate(&mut self, win: Win, f: impl FnOnce(&mut Model)) {
         self.model.path_edit = None;
         f(&mut self.model);
         self.model.leave_if_gone();
+        self.tree_follows(win);
         if let Some(p) = self.model.look_inside.take() {
             self.take_out(win, vec![p], After::Open);
         }
@@ -6413,6 +6545,14 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            TREE_READY => {
+                self.tree_heard(win);
+                Some(0)
+            }
+            WM_TIMER if m.wparam == tree::TIMER => {
+                self.open_cursor(win);
+                Some(0)
+            }
             PLACE_READY => {
                 self.model.hear_place();
                 self.keep_place_watch();
@@ -6477,6 +6617,10 @@ impl WindowHandler for App {
                     }
                 }
                 let hit = self.model.hit(Self::size(win), dx, dy);
+                if !matches!(hit, Some(Hit::Side(_))) && self.model.tree.keys {
+                    self.model.tree.keys = false;
+                    win.invalidate();
+                }
                 let plain = !msg::key_down(VK_CONTROL) && !msg::key_down(VK_SHIFT);
                 let turned = self.activated.elapsed() > Duration::from_millis(500);
                 if let Some(Hit::Row(k)) = hit
@@ -7021,19 +7165,20 @@ impl WindowHandler for App {
                     {
                         self.navigate(win, |m| m.open_dir(pc::THIS_PC.into(), true));
                     }
-                    Some(Hit::Side(i)) => {
-                        if let Some(SideLine::Place(p)) = self.model.sidebar.get(i) {
-                            let path = p.path.clone();
-                            if let Some(d) = self.model.offline_at(&path).cloned() {
-                                let t = format!("Connecting {} to {}…", d.letter, d.folder);
-                                self.model.note = Some((t, false));
-                                self.read_drives(win, Some(d));
-                                win.invalidate();
-                            } else {
-                                self.navigate(win, |m| m.open_dir(path, true));
-                            }
+                    Some(Hit::Side(i)) if self.model.options.tree => {
+                        // The keys go to the tree now.
+                        let node = self.model.twig_at(i).map(|t| t.node.clone());
+                        self.model.tree.keys = true;
+                        self.model.tree.cursor = node;
+                        win.kill_timer(tree::TIMER);
+                        if self.model.chevron_at(i, x) {
+                            self.model.toggle_twig(i);
+                            self.tree_changed(win);
+                        } else {
+                            self.open_side(win, i);
                         }
                     }
+                    Some(Hit::Side(i)) => self.open_side(win, i),
                     Some(Hit::Nav(Nav::Back)) => self.navigate(win, Model::go_back),
                     Some(Hit::Nav(Nav::Forward)) => self.navigate(win, Model::go_forward),
                     Some(Hit::Nav(Nav::Up)) => self.navigate(win, Model::go_up),
@@ -7074,6 +7219,7 @@ impl WindowHandler for App {
                     }
                     Some(Hit::Switch(i)) => {
                         self.model.flip(i);
+                        self.tree_follows(win);
                         win.invalidate();
                     }
                     Some(Hit::Tick(k)) => {
@@ -7164,6 +7310,15 @@ impl WindowHandler for App {
                     if !self.end_rename(win, true) {
                         return Some(0);
                     }
+                }
+                // A folder of the tree opens or closes, as in Windows.
+                if let Some(Hit::Side(i)) = hit
+                    && self.model.options.tree
+                    && !self.model.chevron_at(i, x)
+                    && self.model.toggle_twig(i)
+                {
+                    self.tree_changed(win);
+                    return Some(0);
                 }
                 if let Some(Hit::Analyze(h)) = self.model.hit(Self::size(win), x, y) {
                     let target = self.model.analysis.as_mut().and_then(|a| {
@@ -7356,6 +7511,7 @@ impl WindowHandler for App {
                 }
                 Some(0)
             }
+            WM_KEYDOWN if self.tree_key(win, m.vkey()) => Some(0),
             WM_KEYDOWN if self.shortcut(win, m.vkey()) => Some(0),
             WM_KEYDOWN if self.move_key(win, m.vkey()) => Some(0),
             WM_KEYDOWN if msg::key_down(VK_CONTROL) && m.vkey() == b'L' as u16 => {
@@ -8151,6 +8307,18 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
     let options = std::env::var("CROWSHELL_SNAPSHOT_OPTIONS").unwrap_or_default();
     m.options = Options::parse(&options.replace(';', "\n"));
     m.mode = m.options.view;
+    // With the tree: opened down to the folder shown (with "Expand to open folder"), read here;
+    // CROWSHELL_SNAPSHOT_TREE=keys: the keys are in it.
+    if m.options.tree {
+        m.tree_now();
+        if let Some(n) = m.tree.reveal.take()
+            && let Some(i) = m.line_of(&n)
+        {
+            m.tree.cursor = Some(n);
+            m.side_into_view(size, i);
+        }
+        m.tree.keys = std::env::var("CROWSHELL_SNAPSHOT_TREE").is_ok_and(|v| v == "keys");
+    }
     m.refresh_view();
     m.want_facts(size);
     let px = dpi::to_px(m.mode.thumb(), d) as u32;
