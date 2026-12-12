@@ -105,6 +105,9 @@ pub struct Editor {
     channels: [Rect; 3],
     history: Rect,
     formats: Rect,
+    /// The color shown, among those picked, where it is seen whole: where the menu key opens
+    /// its menu.
+    shown_at: Option<Rect>,
 }
 
 fn solid(c: Rgb) -> Color {
@@ -178,6 +181,7 @@ impl Editor {
             channels: Default::default(),
             history: Rect::default(),
             formats: Rect::default(),
+            shown_at: None,
         };
         e.show(color);
         Ok(e)
@@ -567,11 +571,16 @@ impl Editor {
             ui.text("Colors you pick come here.", &st.wrap, t, FAINT);
         }
         let (picked, color, scroll) = (&self.kept.picked, self.color, self.history_scroll);
+        let cell = |i: usize| {
+            let x = area.x + (i % 2) as f32 * (CELL + gap);
+            let y = area.y + (i / 2) as f32 * (CELL + gap) - scroll;
+            Rect::new(x, y, CELL, CELL)
+        };
+        let shown = picked.iter().position(|c| *c == color).map(cell);
+        self.shown_at = shown.filter(|r| r.y >= area.y && r.bottom() <= area.bottom());
         ui.clip(area.inset(-3.0, -3.0), |ui| {
             for (i, c) in picked.iter().enumerate() {
-                let x = area.x + (i % 2) as f32 * (CELL + gap);
-                let y = area.y + (i / 2) as f32 * (CELL + gap) - scroll;
-                let at = Rect::new(x, y, CELL, CELL);
+                let at = cell(i);
                 ui.c.fill_round_rect(at, 10.0, solid(*c));
                 let id = (SWATCH, i);
                 if *c == color {
@@ -976,6 +985,11 @@ impl App for Editor {
         }
     }
 
+    /// The menu of the color shown, among those picked.
+    fn menu_at(&self) -> Option<(f32, f32)> {
+        self.shown_at.map(|r| (r.x + r.w / 2.0, r.y + r.h / 2.0))
+    }
+
     fn cursor(&self, _: f32, _: f32, over: Option<Id>) -> crow_win32::cursor::Cursor {
         use crow_win32::cursor::Cursor;
         match over {
@@ -1041,6 +1055,31 @@ mod tests {
         });
         assert_eq!(e.kept.formats().count(), n);
         assert_eq!(e.kept.pattern(), FORMATS[0].1);
+    }
+
+    #[test]
+    fn the_menu_key_opens_the_shown_colors_menu() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let mut e = editor();
+        let out = std::env::temp_dir().join(format!("crow-colors-menu-{}.png", std::process::id()));
+        let mut asked = Vec::new();
+        crow_ui::app::snapshot(&out.to_string_lossy(), SIZE, &r, &mut e, |d| {
+            // Red is shown: its Copy and Remove, and the menu is about it.
+            asked.push(d.menu_key().map(|m| m.len()));
+            asked.push(Some(d.app.asked));
+            d.app.step(1);
+            let _ = d.draw();
+            d.menu_key();
+            asked.push(Some(d.app.asked));
+            // A color that was not picked has no menu.
+            d.app.show((1, 2, 3));
+            let _ = d.draw();
+            asked.push(d.menu_key().map(|m| m.len()));
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(asked, [Some(2), Some(0), Some(1), None]);
     }
 
     #[test]
