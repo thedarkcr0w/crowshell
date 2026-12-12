@@ -372,7 +372,6 @@ mod tests {
         let _com = crate::com::init_sta();
         let f = Temp::new("song.mp3", &mp3());
         let all = read(&f.0).unwrap();
-        eprintln!("{all:#?}");
         let title = find(&all, "System.Title");
         assert_eq!((title.text.as_str(), title.writable), ("Salt", true));
         let changes = [
@@ -430,7 +429,6 @@ mod tests {
         };
         let f = Temp::new("photo.jpg", &bytes);
         let all = read(&f.0).unwrap();
-        eprintln!("{all:#?}");
         let taken = find(&all, "System.Photo.DateTaken");
         assert!(taken.writable && taken.look == Look::Date, "{taken:?}");
         write(
@@ -455,9 +453,6 @@ mod tests {
     fn text_has_nothing_to_change() {
         let _com = crate::com::init_sta();
         let f = Temp::new("a.txt", b"hello");
-        let all = read(&f.0).unwrap();
-        eprintln!("{all:#?}");
-        let f = Temp::new("a.docx", b"PK not really");
-        eprintln!("{:#?}", read(&f.0));
+        assert!(read(&f.0).unwrap().iter().all(|d| !d.writable));
     }
 }
