@@ -7,9 +7,9 @@ use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
-use crow_win32::Win;
 use crow_win32::bluetooth::{self, Device};
 use crow_win32::pairing::{self, Answer, Near, Search, Seen, Wants};
+use crow_win32::{Win, ownpage};
 
 use crate::page::{
     Armed, Form, Group, Note, Reply, Row, Source, Tone, Typed, Worker, button, primary, reply,
@@ -23,6 +23,7 @@ const PIN: usize = 5;
 const PRINTERS: usize = 6;
 const SEND: usize = 7;
 const RECEIVE: usize = 8;
+const QUICK: usize = 9;
 /// Device nearby `i` is `NEAR + i`, paired device `i` is `PAIRED + i`.
 const NEAR: usize = 100;
 const PAIRED: usize = 1000;
@@ -379,6 +380,12 @@ impl Source for BluetoothPage {
                     )
                     .with(vec![button("Send", SEND), button("Receive", RECEIVE)]),
                     printers.with(vec![button("Printers", PRINTERS)]),
+                    Row::new(
+                        '\u{E7E7}',
+                        "Offer devices that are near",
+                        "A notification when a device nearby is ready to pair (Swift Pair)",
+                    )
+                    .switched(ownpage::QUICK_PAIR.on(), QUICK),
                 ],
             ),
         ]
@@ -400,6 +407,7 @@ impl Source for BluetoothPage {
             NO => self.answer(false),
             PIN => self.pin.focus = Some(0),
             PRINTERS => crate::go(win, crate::SEC_PRINTERS),
+            QUICK => return crate::owned::said(ownpage::QUICK_PAIR.flip()),
             SEND | RECEIVE => {
                 let exe = crow_win32::elevated::system32("fsquirt.exe");
                 let args = if id == SEND { "-send" } else { "-receive" };
