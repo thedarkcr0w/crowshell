@@ -22,8 +22,8 @@
 //! E edits the picture (`editor.rs`): crop, turn, straighten, colors, size; it is saved as a
 //! copy beside it, or over it after a question.
 //!
-//! Known gaps: rotating is for viewing, until Ctrl+S saves it; moving pictures can't be
-//! edited. What WIC has no encoder for (HEIC, WebP, AVIF) is saved as a JPEG or PNG copy.
+//! Known gaps: rotating is for viewing, until Ctrl+S saves it (a JPEG without encoding it
+//! again, `lossless.rs`); moving pictures can't be edited. What WIC has no encoder for (HEIC, WebP, AVIF) is saved as a JPEG or PNG copy.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
@@ -34,6 +34,7 @@ extern crate crow_win32;
 mod edit;
 mod editor;
 mod loader;
+mod lossless;
 mod model;
 mod view;
 
@@ -111,6 +112,8 @@ enum Event {
     Editing(PathBuf, Result<Box<Photo>, String>),
     /// It was saved: from which file, into which.
     Saved(PathBuf, Result<PathBuf, String>),
+    /// A JPEG was turned without encoding it again.
+    Turned(PathBuf, Result<(), String>),
 }
 
 /// When a file was written, and how large it is.
@@ -381,6 +384,13 @@ impl App {
                 Event::Editing(p, Ok(small)) => self.start_editing(win, &p, *small),
                 Event::Editing(_, Err(e)) => self.note(win, e, true),
                 Event::Saved(from, Ok(to)) => self.saved(win, &from, to),
+                Event::Turned(p, Ok(())) => {
+                    self.stamp = None;
+                    self.model.changed(&p);
+                    self.note(win, "Saved turned, with no loss of quality", false);
+                    self.opened(win);
+                }
+                Event::Turned(_, Err(e)) => self.note(win, format!("Not saved: {e}"), true),
                 Event::Saved(_, Err(e)) => {
                     if let Some(ed) = &mut self.editor {
                         ed.busy = false;
@@ -619,6 +629,20 @@ impl App {
             return self.note(win, "Moving pictures can't be edited", true);
         }
         self.work(win, move || {
+            // A JPEG keeps its picture as it is: only which way is up changes.
+            if lossless::is_jpeg(&p) {
+                let turned = std::fs::read(&p)
+                    .map_err(|e| e.to_string())
+                    .map(|b| lossless::turn(&b, turns));
+                match turned {
+                    Ok(Ok(b)) => {
+                        let r = crow_win32::saving::over_with(&p, &b).map_err(|e| e.to_string());
+                        return Some(Event::Turned(p, r));
+                    }
+                    Err(e) => return Some(Event::Turned(p, Err(e))),
+                    Ok(Err(why)) => eprintln!("not turned losslessly: {why:?}"),
+                }
+            }
             let edit = edit::Edit {
                 turns,
                 ..Default::default()
