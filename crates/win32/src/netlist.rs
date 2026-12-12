@@ -107,7 +107,10 @@ fn read(n: &INetwork) -> crate::Result<Network> {
             .GetTimeCreatedAndConnected(&mut a, &mut b, &mut low, &mut high)
             .ok()
             .map(|()| u64::from(high) << 32 | u64::from(low))
-            .filter(|t| *t > 0);
+            .filter(|t| *t > 0)
+            // Counted in local time (as in the network's profile), not UTC: "for 0m" in
+            // every zone east of Greenwich, an hour too little or too much west of it.
+            .and_then(crate::clock::local_file_time_to_utc);
         Ok(Network {
             id: guid_text(&n.GetNetworkId()?),
             name: String::from_utf16_lossy(&n.GetName()?),
