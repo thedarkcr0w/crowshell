@@ -672,6 +672,7 @@ mod menu_id {
     pub const DETAILS: usize = 6;
     pub const SEARCH: usize = 7;
     pub const COPY: usize = 8;
+    pub const PROPERTIES: usize = 9;
 }
 
 fn create_menu() -> crow_win32::Result<(Window, WindowClass, crow_ui::menu::Mailbox)> {
@@ -1011,6 +1012,9 @@ impl App {
                 entries.push(it(menu_id::DETAILS, '\u{E8FD}', "Go to details", false));
             }
             entries.push(it(menu_id::SEARCH, '\u{E721}', "Search online", false));
+            if item.icon_path.is_some() {
+                entries.push(it(menu_id::PROPERTIES, '\u{E946}', "Properties", false));
+            }
         }
         entries.push(it(menu_id::COPY, '\u{E8C8}', "Copy details", false));
         *mailbox.borrow_mut() = Some(crow_ui::menu::Request {
@@ -1059,6 +1063,15 @@ impl App {
             }
             menu_id::EFFICIENCY => self.toggle_efficiency(win),
             menu_id::LOCATION => self.click(win, Hit::OpenLocation),
+            // The program's file, in Files' Properties: Windows' own needs Explorer.
+            menu_id::PROPERTIES => {
+                let file = item.icon_path.clone().map(std::path::PathBuf::from);
+                if let Some(f) = file
+                    && let Err(e) = crow_win32::filesapp::properties(&[f])
+                {
+                    self.model.status = Some(format!("Can't show its properties: {e}"));
+                }
+            }
             menu_id::DETAILS => {
                 if let Some(pid) = item.pids.first() {
                     self.go_to_process(win, *pid);
