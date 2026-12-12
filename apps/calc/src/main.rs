@@ -9,7 +9,8 @@
 //! calculator (and Windows' Alt+1 to 5: standard, scientific, graphs, programmer's, dates;
 //! Windows 7's Ctrl+E dates and Ctrl+U units), Ctrl+H the history, Ctrl+M/R/P/Q/L memory (store, recall, add, subtract,
 //! clear; as in Windows 10 each MS keeps a number of its own, and M˅ lists them), F9 the sign,
-//! Alt+Up keeps the window on top and Alt+Down no more (the pin in the title bar). Programmer's: & | ^ ~ < > are and, or, xor, not and the shifts.
+//! Alt+Up keeps the window on top and Alt+Down no more (the pin in the title bar).
+//! A right click on a line of the history or of memory copies it or takes it away. Programmer's: & | ^ ~ < > are and, or, xor, not and the shifts.
 //!
 //! ```text
 //! crowshell-calc [standard|scientific|programmer|dates|units|graphs|statistics]
@@ -96,6 +97,8 @@ const T_NOTE: usize = 1;
 const PICK_MODE: usize = 1;
 const PICK_KIND: usize = 20;
 const PICK_UNIT: usize = 60;
+/// A number of the history's or memory's menu: copied, its sum copied, taken away.
+const PICK_ITEM: usize = 10_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
@@ -249,6 +252,8 @@ struct Calc {
     pane: Pane,
     /// Above the other windows, as Windows 10's "Keep on top".
     on_top: bool,
+    /// The line of the history or of memory whose menu is open.
+    menu_for: Option<(Pane, usize)>,
     history_scroll: f32,
     base: u32,
     word: u32,
@@ -341,6 +346,7 @@ impl Calc {
             show_history: false,
             pane: Pane::History,
             on_top: false,
+            menu_for: None,
             history_scroll: 0.0,
             base: 10,
             word: 64,
@@ -734,6 +740,33 @@ impl Calc {
                     self.change_memory(i, if what == 2 { '+' } else { '-' }, v);
                     self.fresh = !self.field.text.is_empty();
                 }
+            }
+        }
+    }
+
+    /// What was picked in the menu of a line of the history or of memory; what to say of it.
+    fn item_picked(&mut self, what: usize, cx: &Cx<'_>) -> Option<&'static str> {
+        let (pane, i) = self.menu_for.take()?;
+        match (pane, what) {
+            (Pane::History, 2) if i < self.history.len() => {
+                self.history.remove(i);
+                None
+            }
+            (Pane::Memory, 2) if i < self.memory.len() => {
+                self.memory.remove(i);
+                None
+            }
+            (Pane::History, _) => {
+                let (sum, answer) = self.history.get(i)?;
+                let text = match what {
+                    1 => format!("{sum} = {answer}"),
+                    _ => answer.clone(),
+                };
+                cx.copy(&text).then_some("Copied")
+            }
+            (Pane::Memory, _) => {
+                let m = self.memory.get(i)?;
+                cx.copy(&pretty(&m.show(16))).then_some("Copied")
             }
         }
     }
@@ -2181,6 +2214,33 @@ impl App for Calc {
                 Some((SEG, i)) => self.go_to_seg(i),
                 _ => return false,
             },
+            // A line of the history, or of memory: copy it, or take it away (Windows 10's menu).
+            Ev::Down {
+                x,
+                y,
+                id: Some((list @ (PAST | MEM_ROW), i)),
+                button: Button::Right,
+                ..
+            } if i != usize::MAX => {
+                let pane = if list == PAST {
+                    Pane::History
+                } else {
+                    Pane::Memory
+                };
+                self.menu_for = Some((pane, i));
+                let item = |k: usize, glyph: char, label: &str| Entry::Item {
+                    id: PICK_ITEM + k,
+                    glyph,
+                    label: label.into(),
+                    danger: false,
+                };
+                let mut v = vec![item(0, '\u{E8C8}', "Copy")];
+                if pane == Pane::History {
+                    v.push(item(1, '\u{E8C8}', "Copy with the sum"));
+                }
+                v.push(item(2, '\u{E74D}', "Delete"));
+                cx.menu(v, (x, y));
+            }
             Ev::Down { .. } => return false,
             Ev::Move { x, .. } if self.mode != Mode::Graphs => {
                 let Calc {
@@ -2216,6 +2276,11 @@ impl App for Calc {
                 }
             }
             Ev::Picked(i) => match i {
+                _ if i >= PICK_ITEM => {
+                    if let Some(said) = self.item_picked(i - PICK_ITEM, cx) {
+                        self.say(cx, said);
+                    }
+                }
                 _ if i >= PICK_UNIT => self.unit = i - PICK_UNIT,
                 _ if i >= PICK_KIND => {
                     self.kind = i - PICK_KIND;
@@ -2477,6 +2542,39 @@ mod tests {
         assert_eq!(c.stat_act(Act::ClearAll), Ok(()));
         assert!(c.stats.is_empty());
         assert_eq!(Mode::by_name("statistics"), Some(Mode::Statistics));
+    }
+
+    #[test]
+    fn lines_have_a_menu() {
+        let _com = crow_win32::com::init_sta(); // the picture is written by WIC
+        let mut c = calc();
+        type_in(&mut c, "1+1=");
+        type_in(&mut c, "2*3=");
+        c.memory('S');
+        let r = Renderer::new().unwrap();
+        let out = std::env::temp_dir().join(format!("crow-calc-menu-{}.png", std::process::id()));
+        app::snapshot(out.to_str().unwrap(), SIZE, &r, &mut c, |d| {
+            let down = |id| Ev::Down {
+                x: 10.0,
+                y: 10.0,
+                id: Some(id),
+                button: Button::Right,
+                clicks: 1,
+            };
+            let (_, menu) = d.tell_asking(down((PAST, 0)));
+            assert_eq!(menu.map(|m| m.len()), Some(3));
+            d.tell(Ev::Picked(PICK_ITEM + 2));
+            let (_, menu) = d.tell_asking(down((MEM_ROW, 0)));
+            assert_eq!(menu.map(|m| m.len()), Some(2));
+            d.tell(Ev::Picked(PICK_ITEM + 2));
+            // The overlay itself has none.
+            let (_, menu) = d.tell_asking(down((PAST, usize::MAX)));
+            assert!(menu.is_none());
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(c.history, [("2×3".into(), "6".into())]);
+        assert!(c.memory.is_empty());
     }
 
     #[test]
