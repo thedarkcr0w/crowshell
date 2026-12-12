@@ -112,6 +112,13 @@ const RTF: &str = "Rich Text Format";
 
 /// Puts a text on the clipboard together with how it looks (RTF), owned by `win`.
 pub fn set_rich(win: Win, text: &str, rtf: &str) -> crate::Result<()> {
+    set_rich_picture(win, text, rtf, &[])
+}
+
+/// The same, and a picture (`CF_DIB` bytes; none when empty) for programs that take only
+/// pictures: what a picture by itself in a text is.
+pub fn set_rich_picture(win: Win, text: &str, rtf: &str, dib: &[u8]) -> crate::Result<()> {
+    use windows::Win32::System::Ole::CF_DIB;
     let units: Vec<u8> = text
         .encode_utf16()
         .chain(core::iter::once(0))
@@ -119,10 +126,14 @@ pub fn set_rich(win: Win, text: &str, rtf: &str) -> crate::Result<()> {
         .collect();
     let mut rtf = rtf.as_bytes().to_vec();
     rtf.push(0);
-    set_all(
-        win,
-        &[(CF_UNICODETEXT.0 as u32, &units), (format_id(RTF), &rtf)],
-    )
+    let mut blocks = vec![
+        (CF_UNICODETEXT.0 as u32, &units[..]),
+        (format_id(RTF), &rtf[..]),
+    ];
+    if !dib.is_empty() {
+        blocks.push((CF_DIB.0 as u32, dib));
+    }
+    set_all(win, &blocks)
 }
 
 /// The formatted text on the clipboard (RTF), if there is any.
