@@ -337,7 +337,9 @@ impl Window {
         if self.playing.as_ref().is_some_and(|p| p.path == from) {
             self.quiet();
         }
-        if to.exists() {
+        // "song" can become "Song": that is the same file.
+        let itself = to.as_os_str().eq_ignore_ascii_case(from.as_os_str());
+        if to.exists() && !itself {
             self.note = Some("There is one of that name already".into());
         } else if let Err(e) = std::fs::rename(&from, &to) {
             self.note = Some(format!("Not renamed: {e}"));
@@ -802,6 +804,12 @@ mod tests {
         a.rename();
         assert_eq!(a.sounds[0].name, "song");
         assert_eq!(a.selected, Some(0));
+        a.renaming = Some((0, Field::with("Song")));
+        a.rename();
+        assert_eq!(
+            (a.sounds[0].name.as_str(), a.note.as_deref()),
+            ("Song", None)
+        );
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(minutes(61.9), "1:01");
         assert_eq!(minutes(3661.0), "1:01:01");
