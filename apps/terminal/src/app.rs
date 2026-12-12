@@ -858,6 +858,9 @@ impl App {
         if self.model.tabs.len() > 1 {
             entries.push(self.item(Cmd::CloseOthers, '\u{E711}', "Close the others"));
         }
+        if self.model.active + 1 < self.model.tabs.len() {
+            entries.push(self.item(Cmd::CloseRight, '\u{E711}', "Close those to the right"));
+        }
         self.show_menu(win, entries, at);
     }
 
@@ -926,6 +929,16 @@ impl App {
             Cmd::CloseOthers => {
                 let keep = self.model.active;
                 for i in (0..self.model.tabs.len()).rev().filter(|i| *i != keep) {
+                    self.model.close_tab(i);
+                }
+                self.refresh(win);
+            }
+            Cmd::CloseRight => {
+                let keep = self.model.active;
+                if keep + 1 >= self.model.tabs.len() {
+                    return false;
+                }
+                for i in (keep + 1..self.model.tabs.len()).rev() {
                     self.model.close_tab(i);
                 }
                 self.refresh(win);

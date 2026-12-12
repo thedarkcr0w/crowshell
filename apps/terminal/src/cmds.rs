@@ -13,6 +13,8 @@ pub enum Cmd {
     ClosePane,
     CloseTab,
     CloseOthers,
+    /// The tabs after this one.
+    CloseRight,
     SplitRight,
     SplitDown,
     /// A pane beside this one, of a profile.
@@ -83,6 +85,7 @@ pub fn all(profiles: &[Profile]) -> Vec<(Cmd, String, String)> {
     add(Cmd::ClosePane, "Close", "Ctrl+Shift+W");
     add(Cmd::CloseTab, "Close tab", "");
     add(Cmd::CloseOthers, "Close other tabs", "");
+    add(Cmd::CloseRight, "Close the tabs to the right", "");
     add(Cmd::Find, "Find", "Ctrl+Shift+F");
     add(Cmd::Copy, "Copy", "Ctrl+Shift+C");
     add(Cmd::Paste, "Paste", "Ctrl+V");
