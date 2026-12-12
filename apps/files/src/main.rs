@@ -5947,7 +5947,12 @@ impl App {
 
     fn on_menu_pick(&mut self, win: Win, id: usize) {
         if id >= desk_menu::FIRST {
-            self.desk_menu.run(win.hwnd(), id);
+            self.desk_menu.run(win.hwnd(), id, move |e| {
+                if let Some(e) = e {
+                    say_later(e);
+                    win.post(EJECTED, 0, 0);
+                }
+            });
             // Read again for the next time: an app may have changed its entries.
             self.desk_menu.start(win, DESK_MENU);
             return;
