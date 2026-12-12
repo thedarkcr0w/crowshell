@@ -20,6 +20,28 @@ use crate::session;
 use crate::vt::{Colors, Progress, Rgb, Term};
 use crate::{BTN, CAP_H, CAP_W, DRAG_ROOM, MSG_PTY, PAD, TAB_H, TAB_MIN_W, TAB_W, utf16};
 
+/// How long a new tab waits for its folder to answer (one on a share that is gone keeps whoever
+/// asks waiting 20 s and more): long enough for a share that is there to say so.
+const PATIENCE: Duration = Duration::from_secs(2);
+
+/// Whether `f` is a folder: on the PC's own drives at once, elsewhere on a thread, waited for
+/// `patience` at most (`None`: no answer by then).
+fn is_folder(f: &str, patience: Duration) -> Option<bool> {
+    let is_dir = |f: &str| std::path::Path::new(f).is_dir();
+    if crow_win32::files::is_on_fixed_drive(f) {
+        return Some(is_dir(f));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let f = f.to_string();
+    std::thread::Builder::new()
+        .name("folder".into())
+        .spawn(move || {
+            let _ = tx.send(is_dir(&f));
+        })
+        .ok()?;
+    rx.recv_timeout(patience).ok()
+}
+
 /// A program in the middle of a frame (synchronized output) is waited for so long.
 pub const SYNC_MS: u64 = 150;
 
@@ -751,10 +773,11 @@ impl Model {
         let home = std::env::var("USERPROFILE").ok();
         let of_profile = profile.and_then(|i| self.profiles[i].folder.clone());
         let mut folder = folder.or(of_profile).or_else(|| self.cwd.clone()).or(home);
-        // Nothing starts in a folder that is gone.
+        // Nothing starts in a folder that is gone, nor in one that doesn't answer (the console
+        // host clears what would be said of it, as the shell starts).
         if folder
-            .as_ref()
-            .is_some_and(|f| !std::path::Path::new(f).is_dir())
+            .as_deref()
+            .is_some_and(|f| is_folder(f, PATIENCE) != Some(true))
         {
             folder = std::env::var("USERPROFILE").ok();
         }
@@ -1169,5 +1192,19 @@ mod tests {
         assert_eq!(line.of_line(3, 80), Some((0, 6)));
         let block = s((1, 9), (3, 2), true);
         assert_eq!(block.of_line(2, 80), Some((2, 10)));
+    }
+
+    /// A tab's folder on a share that is gone keeps the window waiting a moment, not 20 s.
+    #[test]
+    fn a_folder_that_does_not_answer_is_not_waited_for() {
+        let here = std::env::temp_dir();
+        assert_eq!(is_folder(&here.to_string_lossy(), PATIENCE), Some(true));
+        let none = here.join("crow-terminal-none");
+        assert_eq!(is_folder(&none.to_string_lossy(), PATIENCE), Some(false));
+        // 192.0.2.1 is for documentation only (RFC 5737): no one is there.
+        let t = Instant::now();
+        let answer = is_folder(r"\\192.0.2.1\x", Duration::from_millis(300));
+        assert_ne!(answer, Some(true));
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     }
 }
