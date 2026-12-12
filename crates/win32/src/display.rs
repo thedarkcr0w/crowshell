@@ -7,7 +7,10 @@
 //! configuration API. Callers that change a mode must offer to undo it (Settings keeps the old
 //! mode and reverts unless the user confirms), as Windows does.
 //!
-//! Scale is read only: Windows has no documented API to set a monitor's scale.
+//! Scale is read only: Windows has no documented API to set a monitor's scale. One scale for
+//! all displays (Windows 7's custom size, Windows 11's "Custom scaling") is documented as the
+//! values `Win8DpiScaling` and `LogPixels` of `HKCU\Control Panel\Desktop`, which count from
+//! the next sign-in.
 //!
 //! Microsoft Learn:
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumdisplaysettingsexw>
@@ -17,6 +20,7 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-displayconfigsetdeviceinfo>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_get_advanced_color_info>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_set_advanced_color_state>
+//! - <https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/dpi-related-apis-and-registry-settings>
 
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
@@ -697,6 +701,48 @@ impl Output {
     }
 }
 
+// --- One scale for all displays ----------------------------------------------------------------
+
+const DESKTOP: &str = r"Control Panel\Desktop";
+/// The scales Windows allows for all displays, in percent.
+pub const ONE_SCALE: (u32, u32) = (100, 500);
+
+/// `LogPixels` of a scale in percent, and back. (Pure; unit tested.)
+pub fn log_pixels(percent: u32) -> u32 {
+    (percent.clamp(ONE_SCALE.0, ONE_SCALE.1) * 96 + 50) / 100
+}
+
+pub fn percent_of(log_pixels: u32) -> u32 {
+    (log_pixels * 100 + 48) / 96
+}
+
+/// The scale of all displays from the next sign-in, in percent; `None`: each display has its
+/// own (Windows' way since 8.1).
+pub fn one_scale() -> Option<u32> {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+    let dword = |name| crate::sysinfo::reg_dword(HKEY_CURRENT_USER, DESKTOP, name);
+    if dword("Win8DpiScaling")? != 1 {
+        return None;
+    }
+    Some(percent_of(
+        dword("LogPixels").filter(|p| *p > 0).unwrap_or(96),
+    ))
+}
+
+/// One scale for all displays from the next sign-in, or each its own (`None`).
+pub fn set_one_scale(percent: Option<u32>) -> crate::Result<()> {
+    match percent {
+        Some(p) => {
+            crate::userreg::set_dword(DESKTOP, "LogPixels", log_pixels(p))?;
+            crate::userreg::set_dword(DESKTOP, "Win8DpiScaling", 1)
+        }
+        None => {
+            crate::userreg::set_dword(DESKTOP, "Win8DpiScaling", 0)?;
+            crate::userreg::delete(DESKTOP, "LogPixels")
+        }
+    }
+}
+
 /// Sizes offered, largest first.
 pub fn sizes(modes: &[Mode]) -> Vec<(u32, u32)> {
     let mut v: Vec<(u32, u32)> = modes.iter().map(|m| (m.width, m.height)).collect();
@@ -707,7 +753,21 @@ pub fn sizes(modes: &[Mode]) -> Vec<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, Orientation, rates_at, sizes};
+    use super::{Mode, ONE_SCALE, Orientation, log_pixels, percent_of, rates_at, sizes};
+
+    #[test]
+    fn one_scale_in_log_pixels() {
+        assert_eq!(log_pixels(100), 96);
+        assert_eq!(log_pixels(125), 120);
+        assert_eq!(log_pixels(150), 144);
+        assert_eq!(log_pixels(200), 192);
+        assert_eq!(log_pixels(50), 96);
+        assert_eq!(log_pixels(900), 480);
+        for p in (ONE_SCALE.0..=ONE_SCALE.1).step_by(5) {
+            assert_eq!(percent_of(log_pixels(p)), p);
+        }
+        assert_eq!(percent_of(0), 0);
+    }
 
     fn m(width: u32, height: u32, hz: u32) -> Mode {
         Mode { width, height, hz }
