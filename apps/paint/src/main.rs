@@ -1937,7 +1937,9 @@ impl Paint {
         let p = self.img.read(self.img.area());
         let step = self.forgotten + self.undo.len();
         self.busy = Some("Saving…");
+        let doing = crow_ui::doing::Doing::begin();
         cx.work(&self.done.0, move || {
+            let _doing = doing;
             let r = Renderer::new()
                 .and_then(|r| r.save_picture(&path, &p))
                 .map_err(|e| e.message());
@@ -4736,6 +4738,10 @@ fn main() -> ExitCode {
             app::run(o, r, p)
         })(),
     };
+    // A save that was asked for is written to its end, also after the window was closed.
+    while crow_ui::doing::any() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

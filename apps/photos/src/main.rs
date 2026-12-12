@@ -567,7 +567,9 @@ impl App {
                 e.busy = true;
                 let (path, edit) = (e.path.clone(), e.edit.clone());
                 win.invalidate();
+                let doing = crow_ui::doing::Doing::begin();
                 self.work(win, move || {
+                    let _doing = doing;
                     let r = editor::save(&path, &edit, over);
                     Some(Event::Saved(path, r))
                 });
@@ -662,7 +664,9 @@ impl App {
         if self.model.frame_ms().is_some() {
             return self.note(win, "Moving pictures can't be edited", true);
         }
+        let doing = crow_ui::doing::Doing::begin();
         self.work(win, move || {
+            let _doing = doing;
             // A JPEG keeps its picture as it is: only which way is up changes.
             if lossless::is_jpeg(&p) {
                 let turned = std::fs::read(&p)
@@ -1624,6 +1628,10 @@ fn main() -> ExitCode {
         Some("--quick") => run(&args[1..], true),
         _ => run(&args, false),
     };
+    // A save that was asked for is written to its end, also after the window was closed.
+    while crow_ui::doing::any() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

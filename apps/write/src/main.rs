@@ -601,7 +601,9 @@ impl Write {
         // Another program's changes are not written over before that was said: that is looked
         // at where the file is written (a share that is gone keeps whoever looks waiting).
         let read = self.stamp.filter(|_| same);
+        let doing = crow_ui::doing::Doing::begin();
         cx.work(&self.done.0, move || {
+            let _doing = doing;
             if let Some(read) = read
                 && let Some(now) = written(&path)
                 && now != read
@@ -2394,6 +2396,10 @@ fn main() -> ExitCode {
             app::run(o, r, w)
         })(),
     };
+    // A save that was asked for is written to its end, also after the window was closed.
+    while crow_ui::doing::any() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
