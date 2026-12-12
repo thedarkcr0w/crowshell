@@ -6,6 +6,8 @@
 //!   gap, with an equalizer (`equalizer.rs`). Films by Media Foundation.
 //! - Visualizations (`visual.rs`): bars, alchemy, strings. Full screen: F11 or a double click.
 //! - Media keys and the dock's card of what is playing (`crow_win32::transport`).
+//! - Lyrics (Ctrl+L, or the button with three dots): the words in the song's file, as Windows
+//!   Media Player wrote them (`crow_win32::tags::lyrics`), in the panel at the right.
 //! - The song before, play or pause, and the next as buttons in the window's preview on the
 //!   taskbar, Explorer's or the dock's (`crow_win32::taskbarlist::ThumbBar`).
 //! - A small player: Ctrl+M.
@@ -19,7 +21,7 @@
 //! ```text
 //! crowshell-player [files or folders]   # plays them
 //! crowshell-player --snapshot out.png [albums|album|artists|songs|films|now|equalizer|queue|
-//!                                      drag|details|subtitles|small|most]
+//!                                      drag|details|subtitles|small|most|lyrics]
 //! ```
 //!
 //! Space (or Ctrl+P) plays and pauses, Ctrl+S stops, Ctrl+Left (or Ctrl+B) and Ctrl+Right
@@ -171,6 +173,7 @@ const P_LATER: usize = 24;
 const P_SLEEP_OFF: usize = 25;
 const P_SLEEP_SONG: usize = 26;
 const P_NO_SUBS: usize = 27;
+const P_LYRICS: usize = 28;
 const P_SLEEP: usize = 40;
 const P_SPEED: usize = 60;
 const P_SUBS: usize = 100;
@@ -253,6 +256,7 @@ enum Panel {
     Queue,
     Equalizer,
     Details,
+    Lyrics,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -335,6 +339,8 @@ enum News {
     Rated(PathBuf, u32, Result<(), String>),
     /// The picture of what is playing, for the rest of Windows.
     Art(PathBuf, Vec<u8>),
+    /// The words of a song, if it has them.
+    Lyrics(PathBuf, Option<String>),
 }
 
 /// Songs read to be played, or (`true`) added to what plays.
@@ -434,6 +440,10 @@ struct Player {
     /// Where the queue's rows were drawn: the top, the place in the order of the first, and
     /// how many.
     queue_rows: (f32, usize, usize),
+    /// The words of the song they were read for (`None` while they are read), and how far
+    /// they are scrolled.
+    lyrics: Option<(PathBuf, Option<String>)>,
+    lyrics_scroll: f32,
 }
 
 /// The song before, play or pause, and the next, in the window's preview on the taskbar, as
@@ -606,6 +616,8 @@ impl Player {
             counted: false,
             thumbs: None,
             queue_rows: (0.0, 0, 0),
+            lyrics: None,
+            lyrics_scroll: 0.0,
         })
     }
 
@@ -1040,6 +1052,7 @@ impl Player {
         power::keep_display_on(song.film());
         self.write_ratings(cx);
         self.show_thumbs(true);
+        self.read_lyrics(cx);
     }
 
     fn film(&mut self, song: &Song) -> crow_win32::Result<()> {
@@ -1509,6 +1522,8 @@ impl Player {
             sleep.push(item(P_SLEEP_OFF, '\u{E711}', "Off"));
         }
         list.push(sub('\u{E708}', "Sleep timer", sleep));
+        let lyrics = self.panel == Panel::Lyrics;
+        list.push(choice(P_LYRICS, "Lyrics\tCtrl+L".into(), lyrics));
         if let Some(film) = &self.video {
             let s = &self.subs;
             let mut subs = vec![choice(P_NO_SUBS, "None".into(), s.chosen.is_none())];
@@ -1568,6 +1583,10 @@ impl Player {
                 self.tick_subtitles(cx);
             }
             P_SLEEP_OFF => self.set_sleep(None, cx),
+            P_LYRICS => {
+                self.show_panel(Panel::Lyrics);
+                self.read_lyrics(cx);
+            }
             P_SLEEP_SONG => {
                 self.set_sleep(None, cx);
                 self.stop_after = true;
@@ -2283,6 +2302,30 @@ impl Player {
         self.details = None;
     }
 
+    /// Reads on a thread the words of what plays, while they are shown.
+    fn read_lyrics(&mut self, cx: &Cx<'_>) {
+        if self.panel != Panel::Lyrics {
+            return;
+        }
+        let Some(song) = self.now() else {
+            self.lyrics = None;
+            return;
+        };
+        if self.lyrics.as_ref().is_some_and(|l| l.0 == song.path) {
+            return;
+        }
+        self.lyrics = Some((song.path.clone(), None));
+        self.lyrics_scroll = 0.0;
+        if self.demo {
+            return;
+        }
+        let path = song.path.clone();
+        cx.work(&self.news.0, move || {
+            let words = tags::lyrics(&path);
+            Some(News::Lyrics(path, words))
+        });
+    }
+
     /// A slider is dragged to a place.
     fn dragged(&mut self, x: f32, y: f32) {
         let part = |r: Rect| ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
@@ -2472,6 +2515,10 @@ impl Player {
             _ if letter(b'M') => self.set_small(cx),
             _ if letter(b'E') => self.show_panel(Panel::Equalizer),
             _ if letter(b'Q') => self.show_panel(Panel::Queue),
+            _ if letter(b'L') => {
+                self.show_panel(Panel::Lyrics);
+                self.read_lyrics(cx);
+            }
             _ if letter(b'H') => self.clicked(SHUFFLE, cx),
             _ if letter(b'T') => self.clicked(REPEAT, cx),
             F11 => self.set_full(self.full.is_none(), cx),
@@ -2561,6 +2608,12 @@ fn rate_file(path: &Path, rating: u32) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+/// Words in lines as Windows draws them: each line ends in one `\n`.
+fn utf16_of_lines(words: &str) -> Vec<u16> {
+    let words = words.trim().replace("\r\n", "\n").replace('\r', "\n");
+    words.encode_utf16().collect()
 }
 
 /// What others are told of a song.
@@ -3081,6 +3134,45 @@ impl Player {
         }
     }
 
+    /// The words of what plays, as Windows Media Player showed them.
+    fn draw_lyrics(&mut self, ui: &mut Ui<'_, '_>, r: Rect) {
+        let st = ui.st;
+        let t = Rect::new(r.x + 16.0, r.y + 4.0, 200.0, 34.0);
+        ui.text("Lyrics", &st.heading, t, TEXT);
+        let (x, w) = (r.x + 16.0, r.w - 32.0);
+        let say = |ui: &mut Ui<'_, '_>, text: &str| {
+            let t = Rect::new(r.x, r.y + 74.0, r.w, 24.0);
+            ui.text(text, &st.body_c, t, FAINT);
+        };
+        let Some(song) = self.now() else {
+            return say(ui, "Nothing is playing");
+        };
+        ui.text(
+            &song.title,
+            &st.strong,
+            Rect::new(x, r.y + 40.0, w, 20.0),
+            TEXT,
+        );
+        let by = if song.film() { "Film" } else { song.by() };
+        ui.text(by, &st.small, Rect::new(x, r.y + 59.0, w, 18.0), MUTED);
+        let words = match &self.lyrics {
+            Some((p, Some(words))) if *p == song.path => words.as_str(),
+            Some((p, None)) if *p == song.path => return,
+            _ => "",
+        };
+        if words.trim().is_empty() {
+            return say(ui, "There are no lyrics in this song's file");
+        }
+        let text = utf16_of_lines(words);
+        let area = Rect::new(x, r.y + 88.0, w, r.bottom() - r.y - 96.0);
+        let tall = ui.r.measure_height(&text, &st.wrap, w) + 12.0;
+        self.lyrics_scroll = self.lyrics_scroll.clamp(0.0, (tall - area.h).max(0.0));
+        let y = area.y - self.lyrics_scroll;
+        ui.clip(area, |ui| {
+            ui.c.text(&text, &st.wrap, Rect::new(x, y, w, tall), TEXT);
+        });
+    }
+
     fn draw_details(&mut self, ui: &mut Ui<'_, '_>, r: Rect) {
         let st = ui.st;
         let Some(d) = &mut self.details else { return };
@@ -3469,6 +3561,7 @@ impl App for Player {
             match self.panel {
                 Panel::Queue => self.draw_queue(ui, r),
                 Panel::Details => self.draw_details(ui, r),
+                Panel::Lyrics => self.draw_lyrics(ui, r),
                 _ => self.draw_equalizer(ui, r),
             }
         }
@@ -3539,6 +3632,14 @@ impl App for Player {
             }
             Ev::Click(MORE) => self.more(cx.at, cx),
             Ev::Click(id) => self.clicked(id, cx),
+            Ev::Wheel { x, y, notches, .. }
+                if self.panel == Panel::Lyrics
+                    && x >= cx.size.0 - PANEL_W
+                    && y < cx.size.1 - BAR_H =>
+            {
+                let step = crow_win32::wheel::by(notches, 54.0, 300.0);
+                self.lyrics_scroll = (self.lyrics_scroll - step).max(0.0);
+            }
             Ev::Wheel { x, y, notches, .. } => {
                 let v = self.volume_r;
                 if Rect::new(v.x - 50.0, v.y - 20.0, v.w + 70.0, v.h + 40.0).contains(x, y) {
@@ -3682,6 +3783,11 @@ impl Player {
                 }
                 News::Changed(path, r) => self.changed(path, r, cx),
                 News::Rated(path, rating, r) => self.was_rated(path, rating, r, cx),
+                News::Lyrics(path, words) => {
+                    if let Some(l) = self.lyrics.as_mut().filter(|l| l.0 == path) {
+                        l.1 = Some(words.unwrap_or_default());
+                    }
+                }
                 News::Art(path, bytes) => {
                     if let Some(s) = self.now().filter(|s| s.path == path)
                         && let Some(t) = &self.transport
@@ -3706,6 +3812,7 @@ impl Player {
                     self.counted = false;
                     self.after();
                     self.write_ratings(cx);
+                    self.read_lyrics(cx);
                     if let Some(s) = self.now() {
                         self.tell_windows(&s, cx);
                         if let Some(w) = self.win {
@@ -3894,6 +4001,15 @@ fn snapshot(out: &str, what: &str, r: &Renderer) -> crow_win32::Result<()> {
     match what {
         "artists" => p.go(View::Artists),
         "most" => p.go(View::Auto(Auto::Most)),
+        "lyrics" => {
+            p.panel = Panel::Lyrics;
+            let path = p.now().map(|s| s.path.clone()).unwrap_or_default();
+            let words = "The harbour lights are low tonight\nAnd every boat is home\n\n\
+                         I count the ropes, I count the waves\nI count the hours alone\n\n\
+                         So leave a lantern in the window, leave the door undone\n\
+                         The tide will turn, the morning comes\nAnd then the long way home";
+            p.lyrics = Some((path, Some(words.into())));
+        }
         "songs" => p.go(View::Songs),
         "films" => p.go(View::Films),
         "album" => p.go(View::Album(3)),
@@ -4243,5 +4359,51 @@ mod tests {
         );
         p.queue_rows = (100.0, 0, 0);
         assert_eq!(p.queue_place(120.0), None);
+    }
+
+    #[test]
+    fn the_words_of_what_plays_are_shown() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        // An MP3 with words, as Windows Media Player wrote them (USLT, UTF-16).
+        let mut body = vec![1u8];
+        body.extend(b"eng");
+        body.extend([0xFF, 0xFE, 0, 0, 0xFF, 0xFE]);
+        body.extend(
+            "Low tide\r\nHigh tide"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
+        let mut mp3 = b"ID3\x03\0\0\0\0\0".to_vec();
+        mp3.push(body.len() as u8 + 10);
+        mp3.extend(b"USLT");
+        mp3.extend((body.len() as u32).to_be_bytes());
+        mp3.extend([0, 0]);
+        mp3.extend(body);
+        let mut frame = vec![0u8; 417];
+        frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
+        mp3.extend(frame.repeat(20));
+        let f = std::env::temp_dir().join(format!("crow-player-words-{}.mp3", std::process::id()));
+        std::fs::write(&f, mp3).unwrap();
+        let mut p = player(0);
+        p.queue = vec![Rc::new(Song::plain(&f))];
+        p.arrange(0);
+        let out = std::env::temp_dir().join("crowshell-player-words.png");
+        let out = out.to_string_lossy().into_owned();
+        app::snapshot(&out, SIZE, &r, &mut p, |d| {
+            d.mods.ctrl = true;
+            d.tell(Ev::Key(u16::from(b'L')));
+            d.tell(Ev::Ready);
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(p.panel, Panel::Lyrics);
+        let words = p.lyrics.and_then(|l| l.1);
+        assert_eq!(words.as_deref(), Some("Low tide\r\nHigh tide"));
+        assert_eq!(
+            utf16_of_lines("\r\nA\r\nB\rC\n"),
+            "A\nB\nC".encode_utf16().collect::<Vec<_>>()
+        );
     }
 }

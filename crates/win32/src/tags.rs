@@ -126,6 +126,18 @@ pub fn write(path: &Path, old: &Tags, new: &Tags) -> crate::Result<()> {
     unsafe { store.Commit() }
 }
 
+/// The words of a song, where its file has them (an MP3's `USLT`, as Windows Media Player
+/// wrote them, and the like). Worker threads with COM only.
+/// <https://learn.microsoft.com/en-us/windows/win32/properties/props-system-music-lyrics>
+pub fn lyrics(path: &Path) -> Option<String> {
+    let w = crate::wide(&path.to_string_lossy());
+    // SAFETY: a NUL-terminated path; the store is released on drop.
+    let store: IPropertyStore =
+        unsafe { SHGetPropertyStoreFromParsingName(PCWSTR(w.as_ptr()), None, GPS_BESTEFFORT) }
+            .ok()?;
+    value(&store, "System.Music.Lyrics", as_text)
+}
+
 /// Gives a file Windows' stars, `rating` 1 to 99 ([`Tags::rating`]), or takes them away (0).
 /// As [`write`].
 pub fn rate(path: &Path, rating: u32) -> crate::Result<()> {
@@ -209,6 +221,37 @@ mod tests {
         frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
         b.extend(frame.repeat(80));
         b
+    }
+
+    /// The same with words: UTF-16, as Windows Media Player wrote them.
+    fn mp3_with_lyrics(words: &str) -> Vec<u8> {
+        let mut body = vec![1u8];
+        body.extend(b"eng");
+        body.extend([0xFF, 0xFE, 0, 0, 0xFF, 0xFE]);
+        body.extend(words.encode_utf16().flat_map(u16::to_le_bytes));
+        let mut frames = b"USLT".to_vec();
+        frames.extend((body.len() as u32).to_be_bytes());
+        frames.extend([0, 0]);
+        frames.extend(body);
+        let mut b = b"ID3\x03\0\0\0\0\0".to_vec();
+        b.push(frames.len() as u8);
+        b.extend(frames);
+        let mut frame = vec![0u8; 417];
+        frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
+        b.extend(frame.repeat(80));
+        b
+    }
+
+    #[test]
+    fn reads_the_words_of_a_song() {
+        let _com = crate::com::init_sta();
+        let f = std::env::temp_dir().join(format!("crow-words-{}.mp3", std::process::id()));
+        std::fs::write(&f, mp3_with_lyrics("Line one\r\nLine twø")).unwrap();
+        assert_eq!(lyrics(&f).as_deref(), Some("Line one\r\nLine twø"));
+        std::fs::write(&f, mp3()).unwrap();
+        assert_eq!(lyrics(&f), None);
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(lyrics(Path::new(r"C:\none.mp3")), None);
     }
 
     fn comments() -> Vec<u8> {
