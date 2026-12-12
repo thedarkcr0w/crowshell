@@ -278,6 +278,7 @@ impl WindowHandler for Assist {
                         self.pick(win, now);
                         return Some(0);
                     }
+                    _ if k == VK_TAB.0 && key_down(VK_SHIFT) => now.saturating_sub(1),
                     _ if k == VK_RIGHT.0 || k == VK_TAB.0 => now + 1,
                     _ if k == VK_LEFT.0 => now.saturating_sub(1),
                     _ if k == VK_DOWN.0 => now + columns,
