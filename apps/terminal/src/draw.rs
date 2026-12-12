@@ -8,7 +8,7 @@ use crow_config::terminal::Cursor;
 use crow_render::{Canvas, Color, Rect};
 use crow_theme::{window as wt, *};
 
-use crate::model::{Fonts, Hit, Model, Pane, grid_origin};
+use crate::model::{Fonts, Hit, Model, Pane, back_chip, grid_origin, scroll_track, thumb};
 use crate::over::Over;
 
 use crate::vt::{
@@ -543,16 +543,18 @@ impl Model {
     }
 
     fn draw_scroll_hint(&self, c: &mut Canvas<'_>, place: Rect, p: &Pane) {
-        // A slim position bar on the right edge and a "back to now" chip.
-        let view = p.term.size().1 as f32;
-        let total = p.term.back() as f32 + view;
-        let first = (p.term.back() - p.offset.min(p.term.back())) as f32;
-        let track = Rect::new(place.right() - 8.0, place.y + 8.0, 3.0, place.h - 16.0);
-        let h = (track.h * view / total).max(24.0);
-        let y = track.y + (track.h - h) * first / (total - view).max(1.0);
-        c.fill_round_rect(Rect::new(track.x, y, track.w, h), 1.5, MUTED);
-        let chip = Rect::new(place.right() - 190.0, place.bottom() - 40.0, 170.0, 28.0);
+        // A slim position bar on the right edge (it can be dragged) and a "back to now" chip.
+        let track = scroll_track(place);
+        let (y, h) = thumb(track, p.term.back(), p.term.size().1, p.offset);
+        let held = matches!(self.hover, Some(Hit::Bar(id)) if id == p.id);
+        let color = if held { TEXT } else { MUTED };
+        c.fill_round_rect(Rect::new(track.x, y, track.w, h), 1.5, color);
+        let chip = back_chip(place);
+        let over = matches!(self.hover, Some(Hit::Back(id)) if id == p.id);
         c.fill_round_rect(chip, 14.0, MENU);
+        if over {
+            c.fill_round_rect(chip, 14.0, wt::CARD_HOVER);
+        }
         c.stroke_round_rect(chip.inset(0.5, 0.5), 13.5, wt::BORDER, 1.0);
         c.text(
             &utf16(&format!(

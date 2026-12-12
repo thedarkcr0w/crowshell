@@ -20,7 +20,7 @@ use crate::cmds::{self, Cmd};
 use crate::find::{self, At};
 use crate::keys::{self, Mods, MouseEvent};
 use crate::mark;
-use crate::model::{Change, Hit, Model, SYNC_MS, Select, What};
+use crate::model::{self, Change, Hit, Model, SYNC_MS, Select, What, scroll_track};
 use crate::over::{Find, Over, OverHit, Palette};
 use crate::panes::Divider;
 use crate::session::Session;
@@ -74,6 +74,8 @@ enum Drag {
     Tab(usize, f32, bool),
     /// On a link, which opens when the mouse goes up there.
     Link(String),
+    /// The bar of a pane that is scrolled back.
+    Bar(usize),
 }
 
 pub struct App {
@@ -1439,7 +1441,7 @@ impl App {
     /// The pane under a point.
     fn pane_at(&self, x: f32, y: f32) -> Option<usize> {
         match self.model.hit(x, y) {
-            Some(Hit::Grid(id)) => Some(id),
+            Some(Hit::Grid(id) | Hit::Bar(id) | Hit::Back(id)) => Some(id),
             _ => None,
         }
     }
@@ -1493,6 +1495,19 @@ impl App {
             Some(Hit::Grid(id)) => {
                 self.focus_pane(win, id);
                 self.press_in(win, m, id, x, y);
+            }
+            Some(Hit::Back(id)) => {
+                if let Some(p) = self.model.pane_of_mut(id) {
+                    p.offset = 0;
+                }
+                self.model.hover = None;
+                win.invalidate();
+            }
+            Some(Hit::Bar(id)) => {
+                self.focus_pane(win, id);
+                self.drag = Drag::Bar(id);
+                win.set_capture();
+                self.bar_to(win, id, y);
             }
             // Caption buttons arrive as non-client messages.
             Some(Hit::Minimize | Hit::Maximize | Hit::CloseWindow) | None => {}
@@ -1605,6 +1620,10 @@ impl App {
                 }
             }
             Drag::Link(_) => {}
+            Drag::Bar(id) => {
+                let id = *id;
+                self.bar_to(win, id, y);
+            }
             Drag::None => {
                 let hit = self.model.hit(x, y);
                 if hit != self.model.hover {
@@ -1623,6 +1642,22 @@ impl App {
                     self.look_for_link(win, msg::key_down(VK_CONTROL));
                 }
             }
+        }
+    }
+
+    /// Scrolls a pane as far back as its bar was dragged.
+    fn bar_to(&mut self, win: Win, id: usize, y: f32) {
+        let Some(place) = self.model.place_of(id) else {
+            return;
+        };
+        let Some(p) = self.model.pane_of_mut(id) else {
+            return;
+        };
+        let back = p.term.back();
+        let offset = model::offset_at(scroll_track(place), back, p.term.size().1, y);
+        if offset != p.offset {
+            p.offset = offset;
+            win.invalidate();
         }
     }
 
@@ -1668,7 +1703,7 @@ impl App {
                     self.open_link(&uri);
                 }
             }
-            Drag::Divider(_) | Drag::Tab(..) => {}
+            Drag::Divider(_) | Drag::Tab(..) | Drag::Bar(_) => {}
         }
         win.release_capture();
     }
