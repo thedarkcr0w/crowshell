@@ -6,6 +6,8 @@
 //!   gap, with an equalizer (`equalizer.rs`). Films by Media Foundation.
 //! - Visualizations (`visual.rs`): bars, alchemy, strings. Full screen: F11 or a double click.
 //! - Media keys and the dock's card of what is playing (`crow_win32::transport`).
+//! - The song before, play or pause, and the next as buttons in the window's preview on the
+//!   taskbar, Explorer's or the dock's (`crow_win32::taskbarlist::ThumbBar`).
 //! - A small player: Ctrl+M.
 //! - Stars, as Windows Media Player gave them: in a song's menu, or clicked in its row where
 //!   songs have some. They are written into the file (`System.Rating`), where Windows and other
@@ -61,9 +63,11 @@ use crow_theme::{ACCENT, AMBER, FAINT, FONT, FONT_DISPLAY, MUTED, TEXT};
 use crow_ui::app::field::Field;
 use crow_ui::app::{self, App, Button, Cx, Ev, Id, Kind, READY, Ui};
 use crow_ui::menu::Entry;
+use crow_win32::icon::Icon;
 use crow_win32::msg::*;
 use crow_win32::process::Only;
 use crow_win32::tags::{self, Tags};
+use crow_win32::taskbarlist::{self, Thumb, ThumbBar};
 use crow_win32::transport::{self, Press, Transport};
 use crow_win32::video::{self, Video};
 use crow_win32::{Hwnd, Placement, PxRect, Win, console, dpi, filesapp, power};
@@ -423,6 +427,58 @@ struct Player {
     /// How often songs were heard, and whether what plays was, yet.
     plays: Plays,
     counted: bool,
+    /// Buttons in the window's preview on the taskbar.
+    thumbs: Option<Thumbs>,
+}
+
+/// The song before, play or pause, and the next, in the window's preview on the taskbar, as
+/// Windows Media Player had them.
+struct Thumbs {
+    bar: ThumbBar,
+    /// Before, play, pause, next.
+    icons: [Icon; 4],
+}
+
+const THUMB_PREV: u32 = 1;
+const THUMB_PLAY: u32 = 2;
+const THUMB_NEXT: u32 = 3;
+
+/// The pictures of those buttons: white signs with a shadow, which are seen on dark previews
+/// and light ones.
+fn thumb_icons(r: &Renderer, dpi: u32) -> Option<[Icon; 4]> {
+    let px = dpi::to_px(16.0, dpi).clamp(16, 64) as u32;
+    let one = |g| {
+        let p = thumb_picture(r, g, px)?;
+        Icon::from_pixels(p.width, p.height, &p.data)
+    };
+    Some([
+        one('\u{F8AC}')?,
+        one('\u{F5B0}')?,
+        one('\u{F8AE}')?,
+        one('\u{F8AD}')?,
+    ])
+}
+
+fn thumb_picture(r: &Renderer, glyph: char, px: u32) -> Option<crow_render::Pixels> {
+    let size = px as f32;
+    let style = r
+        .text_style(
+            crow_theme::FONT_ICONS,
+            size * 0.75,
+            WEIGHT_NORMAL,
+            Align::Center,
+        )
+        .ok()?;
+    let mut raster = r.raster(px, px).ok()?;
+    let area = raster.area();
+    let mut b = [0u16; 2];
+    let g = glyph.encode_utf16(&mut b);
+    raster.draw(area, |c| {
+        let shade = Rect::new(0.0, size / 16.0, size, size);
+        c.text(g, &style, shade, Color::rgba(0, 0, 0, 0.55));
+        c.text(g, &style, Rect::new(0.0, 0.0, size, size), white(1.0));
+    });
+    Some(raster.read(area))
 }
 
 /// Stars to write into a file, and those being written.
@@ -543,6 +599,7 @@ impl Player {
             writing: Default::default(),
             plays: Plays::load(),
             counted: false,
+            thumbs: None,
         })
     }
 
@@ -976,6 +1033,7 @@ impl Player {
         }
         power::keep_display_on(song.film());
         self.write_ratings(cx);
+        self.show_thumbs(true);
     }
 
     fn film(&mut self, song: &Song) -> crow_win32::Result<()> {
@@ -1114,6 +1172,7 @@ impl Player {
         self.remember();
         self.tick_subtitles(cx);
         self.set_state(transport::State::Paused);
+        self.show_thumbs(false);
         power::keep_display_on(false);
     }
 
@@ -1128,6 +1187,7 @@ impl Player {
         cx.timer(T_TICK, 500);
         self.tick_subtitles(cx);
         self.set_state(transport::State::Playing);
+        self.show_thumbs(true);
     }
 
     fn stop(&mut self, cx: &Cx<'_>) {
@@ -1141,6 +1201,7 @@ impl Player {
         self.at = None;
         cx.stop(T_TICK);
         self.set_state(transport::State::Stopped);
+        self.show_thumbs(false);
         power::keep_display_on(false);
         if let Some(w) = self.win {
             w.set_title("Player");
@@ -1611,6 +1672,47 @@ impl Player {
             }
         }
         self.write_ratings(cx);
+    }
+
+    /// The window has a button on the taskbar now: it gets its buttons in the preview, again
+    /// if the taskbar was made again.
+    fn button_created(&mut self, cx: &Cx<'_>) {
+        let Some(win) = self.win else { return };
+        let Some(icons) = thumb_icons(cx.r, win.dpi()) else {
+            return;
+        };
+        match ThumbBar::new(win) {
+            Ok(bar) => self.thumbs = Some(Thumbs { bar, icons }),
+            Err(e) => eprintln!("preview buttons: {e}"),
+        }
+        self.show_thumbs(self.playing());
+    }
+
+    /// Play or pause, in the preview, as it is now.
+    fn show_thumbs(&mut self, playing: bool) {
+        let some = !self.queue.is_empty();
+        let Some(Thumbs { bar, icons }) = &mut self.thumbs else {
+            return;
+        };
+        let [before, play, pause, next] = &*icons;
+        let (icon, tip) = match playing {
+            true => (pause, "Pause"),
+            false => (play, "Play"),
+        };
+        let thumb = |id, icon, tip, enabled| Thumb {
+            id,
+            icon,
+            tip,
+            enabled,
+        };
+        let all = [
+            thumb(THUMB_PREV, before, "Previous", some),
+            thumb(THUMB_PLAY, icon, tip, true),
+            thumb(THUMB_NEXT, next, "Next", some),
+        ];
+        if let Err(e) = bar.show(&all) {
+            eprintln!("preview buttons: {e}");
+        }
     }
 
     /// The window goes: stars not written yet are written now, and what is being written is
@@ -3603,6 +3705,13 @@ impl Player {
                 }
                 _ => return false,
             },
+            _ if taskbarlist::clicked(m).is_some() => match taskbarlist::clicked(m) {
+                Some(THUMB_PREV) => self.previous(cx),
+                Some(THUMB_PLAY) => self.toggle(cx),
+                Some(THUMB_NEXT) => self.next(false, cx),
+                _ => return false,
+            },
+            id if id == register("TaskbarButtonCreated") => self.button_created(cx),
             id if id == register(OPEN) => {
                 let files = take_left();
                 if files.is_empty() {
@@ -4015,5 +4124,25 @@ mod tests {
         // Heard: half of it, or four minutes of a long one.
         assert!(!heard(59.0, 120.0) && heard(60.0, 120.0) && heard(240.0, 3600.0));
         assert!(!heard(10.0, 0.0));
+    }
+
+    #[test]
+    fn the_preview_buttons_have_pictures() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        assert!(thumb_icons(&r, 96).is_some() && thumb_icons(&r, 144).is_some());
+        let p = thumb_picture(&r, '\u{F8AD}', 24).unwrap();
+        let seen = |a: u8| p.data.chunks(4).filter(|px| px[3] > a).count();
+        // A sign in the middle, and room around it.
+        assert!(
+            seen(200) > 20 && seen(0) < 24 * 24 / 2,
+            "{} {}",
+            seen(200),
+            seen(0)
+        );
+        assert_eq!(&p.data[..4], &[0, 0, 0, 0]);
+        if let Some(out) = std::env::var_os("CROWSHELL_PLAYER_THUMB") {
+            r.save(&p, &out.to_string_lossy()).unwrap();
+        }
     }
 }

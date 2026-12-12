@@ -1131,6 +1131,10 @@ impl<A: App> WindowHandler for Host<A> {
                 self.menu = None;
                 msg::post_quit(0);
             }
+            // A button in the window's preview on the taskbar.
+            _ if crow_win32::taskbarlist::clicked(&m).is_some() => {
+                self.tell(win, Ev::Posted(m));
+            }
             id if (WM_APP..0xC000).contains(&id) || id >= 0xC000 => {
                 self.tell(win, Ev::Posted(m));
             }

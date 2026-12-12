@@ -6,10 +6,11 @@
 //! immediately and do not keep an [`Icon`] around.
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::UI::Shell::{ExtractIconExW, SHDefExtractIconW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, HICON, ICON_BIG, ICON_SMALL,
-    ICON_SMALL2, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
+    CreateIconIndirect, DestroyIcon, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, HICON, ICON_BIG,
+    ICON_SMALL, ICON_SMALL2, ICONINFO, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
 };
 use windows::core::PCWSTR;
 
@@ -40,6 +41,53 @@ impl Icon {
     /// The raw handle, for `crow-render`'s reviewed FFI.
     pub fn raw(&self) -> HICON {
         self.handle
+    }
+
+    /// An icon of our own from a picture: premultiplied BGRA, rows from the top, as
+    /// `crow-render` draws them. `None` when the size doesn't match or Windows says no.
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-createiconindirect>
+    pub fn from_pixels(width: u32, height: u32, premultiplied: &[u8]) -> Option<Self> {
+        let n = width as usize * height as usize;
+        if n == 0 || width > 1024 || height > 1024 || premultiplied.len() != n * 4 {
+            return None;
+        }
+        // Icons have their alpha apart.
+        let mut color = premultiplied.to_vec();
+        for px in color.as_chunks_mut::<4>().0 {
+            let a = u32::from(px[3]);
+            if a > 0 && a < 255 {
+                for c in &mut px[..3] {
+                    *c = (u32::from(*c) * 255 / a).min(255) as u8;
+                }
+            }
+        }
+        // A mask of nothing: the alpha says what is seen. Rows of whole words.
+        let mask = vec![0u8; (width as usize).div_ceil(16) * 2 * height as usize];
+        let (w, h) = (width as i32, height as i32);
+        // SAFETY: both buffers hold whole bitmaps of that size (32 bits a pixel, and 1 bit a
+        // pixel in rows of 16-bit words); the bitmaps are copied by CreateIconIndirect and
+        // deleted once after it.
+        unsafe {
+            let bits = CreateBitmap(w, h, 1, 32, Some(color.as_ptr().cast()));
+            let empty = CreateBitmap(w, h, 1, 1, Some(mask.as_ptr().cast()));
+            let icon = match bits.is_invalid() || empty.is_invalid() {
+                true => None,
+                false => CreateIconIndirect(&ICONINFO {
+                    fIcon: true.into(),
+                    xHotspot: 0,
+                    yHotspot: 0,
+                    hbmMask: empty,
+                    hbmColor: bits,
+                })
+                .ok(),
+            };
+            for b in [bits, empty] {
+                if !b.is_invalid() {
+                    let _ = DeleteObject(b.into());
+                }
+            }
+            icon.map(Self::owned)
+        }
     }
 }
 
