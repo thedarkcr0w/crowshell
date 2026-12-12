@@ -109,6 +109,8 @@ const C_INVERT: usize = 23;
 const C_SEE: usize = 24;
 const C_REPLACE: usize = 25;
 const C_NOTHING: usize = 26;
+/// All but what is selected, as Windows 7's Paint's "Invert selection".
+const C_INVERT_SEL: usize = 27;
 const C_TURN: usize = 30;
 const C_FONT: usize = 50;
 const C_RECENT: usize = 100;
@@ -553,6 +555,9 @@ struct Paint {
     stroke: Option<Stroke>,
     float: Option<Float>,
     sel: Option<PxRect>,
+    /// The selection was turned inside out: all of the picture but this part of it is
+    /// selected, as long as it is still [`Paint::sel`] ([`Paint::hole`]).
+    inverted: Option<PxRect>,
     drag: Drag,
     over: Over,
     focus: usize,
@@ -721,6 +726,7 @@ impl Paint {
             stroke: None,
             float: None,
             sel: None,
+            inverted: None,
             drag: Drag::None,
             over: Over::None,
             focus: 0,
@@ -1098,9 +1104,14 @@ impl Paint {
         if self.float.is_some() {
             self.settle(r);
         }
+        let (a, b) = (ink(self.colors[0]), ink(self.colors[1]));
+        if let Some(hole) = self.hole() {
+            let to = (!with_nothing).then_some(b);
+            let from = if with_nothing { b } else { a };
+            return self.outside(hole, |p| pixels::replace(&mut p[..], from, to));
+        }
         let s = self.img.within(self.sel.unwrap_or(self.img.area()));
         let before = self.img.read(s);
-        let (a, b) = (ink(self.colors[0]), ink(self.colors[1]));
         self.img.rows(s, |_, row| {
             if with_nothing {
                 pixels::replace(row, b, None);
@@ -1163,6 +1174,11 @@ impl Paint {
     fn copy(&mut self, cx: &Cx<'_>) -> bool {
         let Some(win) = cx.win else { return false };
         let mut p = self.chosen();
+        if let Some(h) = self.hole() {
+            // All of it, with the second color where the hole is.
+            p = self.img.read(self.img.area());
+            pixels::fill_rect(&mut p, h, ink(self.colors[1]));
+        }
         // A picture on the clipboard cannot be seen through.
         for q in p.data.as_chunks_mut::<4>().0 {
             let rest = 255 - q[3];
@@ -1186,7 +1202,11 @@ impl Paint {
     }
 
     fn delete(&mut self, r: &Renderer) {
-        if let Some(f) = self.float.take() {
+        if let Some(hole) = self.hole() {
+            let px = ink(self.colors[1]);
+            self.outside(hole, |p| *p = px);
+            (self.sel, self.inverted) = (None, None);
+        } else if let Some(f) = self.float.take() {
             drop(f); // where it was cut from stays empty
         } else if let Some(s) = self.sel.take() {
             self.clear_part(self.img.within(s));
@@ -1246,17 +1266,70 @@ impl Paint {
 
     /// Every color becomes its opposite.
     fn invert(&mut self) {
+        let opposite = |p: &mut [u8; 4]| {
+            for i in 0..3 {
+                p[i] = p[3] - p[i];
+            }
+        };
+        if let Some(hole) = self.hole() {
+            return self.outside(hole, opposite);
+        }
         let s = self.sel.unwrap_or(self.img.area());
         let s = self.img.within(s);
         let before = self.img.read(s);
         self.img.rows(s, |_, row| {
             for p in row.as_chunks_mut::<4>().0 {
-                for i in 0..3 {
-                    p[i] = p[3] - p[i];
-                }
+                opposite(p);
             }
         });
         self.push(Step::patch(s, before.data), false);
+    }
+
+    /// Where a selection turned inside out has its hole ([`C_INVERT_SEL`]): what is selected
+    /// is all of the picture but that.
+    fn hole(&self) -> Option<PxRect> {
+        self.inverted
+            .filter(|h| self.sel == Some(*h) && self.float.is_none())
+    }
+
+    /// Turns the selection inside out, or back. What floats is put down first, and its place
+    /// is the hole.
+    fn invert_selection(&mut self, cx: &Cx<'_>) {
+        if self.hole().is_some() {
+            self.inverted = None;
+            return;
+        }
+        if let Some(f) = &self.float {
+            let b = f.rect();
+            let at = self.img.within(rect(b.x, b.y, b.right(), b.bottom()));
+            self.settle(cx.r);
+            self.sel = (at.width() > 0 && at.height() > 0).then_some(at);
+        }
+        match self.sel {
+            Some(s) => {
+                self.inverted = Some(s);
+                self.tool = Tool::Select;
+            }
+            None => self.say(cx, "Select a part first", false),
+        }
+    }
+
+    /// Changes every pixel but those in `hole`, as one step that can be taken back.
+    fn outside(&mut self, hole: PxRect, mut f: impl FnMut(&mut [u8; 4])) {
+        let all = self.img.area();
+        let before = self.img.read(all);
+        self.img.rows(all, |y, row| {
+            let y = y as i32 + all.top;
+            let inside = (hole.top..hole.bottom).contains(&y);
+            for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                if !(inside && (hole.left..hole.right).contains(&(x as i32 + all.left))) {
+                    f(p);
+                }
+            }
+        });
+        if self.img.read(all).data != before.data {
+            self.push(Step::patch(all, before.data), false);
+        }
     }
 
     // --- Strokes ---
@@ -1784,6 +1857,11 @@ impl Paint {
     // --- Commands ---
 
     fn command(&mut self, cx: &mut Cx<'_>, c: usize) {
+        // What would act on the hole acts on all of the picture.
+        let whole = matches!(c, C_CROP | C_RESIZE | C_ROTATE) || (C_TURN..C_TURN + 5).contains(&c);
+        if whole && self.hole().is_some() {
+            (self.sel, self.inverted) = (None, None);
+        }
         match c {
             C_NEW => self.first_save(cx, Then::New),
             C_OPEN => self.first_save(cx, Then::Choose),
@@ -1827,6 +1905,7 @@ impl Paint {
                 self.settle(cx.r);
                 self.tool = Tool::Select;
                 self.sel = Some(self.img.area());
+                self.inverted = None;
             }
             C_CROP => {
                 if self.sel.is_none() && self.float.is_none() {
@@ -1857,6 +1936,7 @@ impl Paint {
             }
             C_ROTATE => self.turn(cx.r, Turn::Right),
             C_INVERT => self.invert(),
+            C_INVERT_SEL => self.invert_selection(cx),
             C_REPLACE => self.replace(cx.r, false),
             C_NOTHING => self.replace(cx.r, true),
             C_SEE => {
@@ -2135,10 +2215,12 @@ impl Paint {
                 if right {
                     return self.context_menu(cx, x, y);
                 }
-                let inside = self.sel.is_some_and(|s| {
-                    let (px, py) = (p.0 as i32, p.1 as i32);
-                    (s.left..s.right).contains(&px) && (s.top..s.bottom).contains(&py)
-                });
+                // Inside out, a press begins a new one.
+                let inside = self.hole().is_none()
+                    && self.sel.is_some_and(|s| {
+                        let (px, py) = (p.0 as i32, p.1 as i32);
+                        (s.left..s.right).contains(&px) && (s.top..s.bottom).contains(&py)
+                    });
                 if inside && clicks == 1 {
                     let s = self.sel;
                     self.lift(cx.r);
@@ -2306,6 +2388,7 @@ impl Paint {
                     && s.height() > 0
                     && (p.0 - from.0).abs().max((p.1 - from.1).abs()) * self.scale() > 3.0;
                 self.sel = some.then_some(s);
+                self.inverted = None;
             }
             Drag::Move { from, a, b } => {
                 if let Some(f) = &mut self.float {
@@ -2453,6 +2536,7 @@ impl Paint {
                     ..
                 })
             );
+        let inverted = self.hole().is_some();
         let maybe = |id, glyph, label: &str, enabled| Entry::Rich {
             id,
             glyph,
@@ -2469,7 +2553,15 @@ impl Paint {
                 maybe(C_DELETE, '\u{E74D}', "Delete\tDel", some),
                 Entry::Separator,
                 item(C_ALL, '\u{E8B3}', "Select all\tCtrl+A"),
-                maybe(C_CROP, '\u{E7A8}', "Crop to this", some),
+                Entry::Rich {
+                    id: C_INVERT_SEL,
+                    glyph: '\u{E8B2}',
+                    picture: None,
+                    label: "Invert selection".into(),
+                    checked: inverted,
+                    enabled: some || inverted,
+                },
+                maybe(C_CROP, '\u{E7A8}', "Crop to this", some && !inverted),
                 item(C_RESIZE, '\u{E744}', "Resize and slant"),
                 item(C_INVERT, '\u{E7A1}', "Invert colors"),
                 Entry::Rich {
@@ -2910,7 +3002,17 @@ impl Paint {
                 );
                 let r = self.window_rect(r);
                 ants(ui, r);
-                for (i, (x, y)) in eight(r).into_iter().enumerate() {
+                // Inside out: around all of it too, and nothing to pull at.
+                let grips = match self.hole() {
+                    Some(_) => {
+                        let (w, h) = self.img.size();
+                        let all = Rect::new(0.0, 0.0, w as f32, h as f32);
+                        ants(ui, self.window_rect(all));
+                        Vec::new()
+                    }
+                    None => eight(r).to_vec(),
+                };
+                for (i, (x, y)) in grips.into_iter().enumerate() {
                     grip(ui, x, y, (GRIP, 200 + i));
                 }
             }
@@ -3076,7 +3178,12 @@ impl Paint {
             _ => None,
         };
         if let Some((a, b)) = chosen {
-            parts.push(format!("{a:.0} × {b:.0} selected"));
+            let but = if self.hole().is_some() {
+                "all but "
+            } else {
+                ""
+            };
+            parts.push(format!("{but}{a:.0} × {b:.0} selected"));
         }
         if let Some((px, py)) = self.pointer {
             let (a, b) = self.to_picture(px, py);
@@ -3945,11 +4052,12 @@ impl App for Paint {
                         };
                     }
                 }
-                let inside = self.sel.is_some_and(|s| {
-                    let (a, b) = self.to_picture(x, y);
-                    (s.left..s.right).contains(&(a as i32))
-                        && (s.top..s.bottom).contains(&(b as i32))
-                });
+                let inside = self.hole().is_none()
+                    && self.sel.is_some_and(|s| {
+                        let (a, b) = self.to_picture(x, y);
+                        (s.left..s.right).contains(&(a as i32))
+                            && (s.top..s.bottom).contains(&(b as i32))
+                    });
                 match self.tool {
                     Tool::Select if inside => Cursor::Move,
                     Tool::Text => Cursor::Text,
@@ -4233,6 +4341,14 @@ fn snapshot(out: &str, file: Option<&String>) -> crow_win32::Result<()> {
         match demo.as_str() {
             "colors" => {
                 d.click(EDIT);
+            }
+            "inverted" => {
+                // All but the yellow square, as "Invert selection" leaves it.
+                d.app.tool = Tool::Select;
+                let at = |x: f32, y: f32| d.app.to_window((x, y));
+                let (a, b) = (at(670.0, 45.0), at(780.0, 135.0));
+                d.drag(&[a, b]);
+                d.tell(Ev::Picked(C_INVERT_SEL));
             }
             "resize" | "resize-percent" => {
                 d.tell(Ev::Picked(C_RESIZE));
@@ -4685,6 +4801,73 @@ mod tests {
             d.tell(Ev::Key(VK_RETURN.0));
             assert_eq!(d.app.img.size(), (500, NEW.1));
         });
+    }
+
+    #[test]
+    fn a_selection_is_turned_inside_out() {
+        with(|d| {
+            let _ = d.draw();
+            // Nothing is selected: there is nothing to turn.
+            d.tell(Ev::Picked(C_INVERT_SEL));
+            assert_eq!(d.app.hole(), None);
+            d.app.tool = Tool::Select;
+            let (a, b) = (at(d, 10.0, 10.0), at(d, 60.0, 60.0));
+            d.drag(&[a, b]);
+            let part = d.app.sel.unwrap();
+            d.tell(Ev::Picked(C_INVERT_SEL));
+            assert_eq!(d.app.hole(), Some(part));
+            let _ = d.draw();
+            // Delete makes all but the part the second color.
+            let red = [0, 0, 255, 255];
+            d.app.colors[1] = Color::rgba(255, 0, 0, 1.0);
+            d.tell(Ev::Key(VK_DELETE.0));
+            let p = all(d);
+            assert_eq!(pixels::at(&p, 5, 5), Some(red));
+            assert_eq!(pixels::at(&p, 900, 500), Some(red));
+            assert_eq!(pixels::at(&p, 30, 30), Some([255; 4]));
+            assert_eq!(d.app.sel, None);
+            // One step to take back.
+            ctrl(d, 'Z');
+            assert_eq!(pixels::at(&all(d), 5, 5), Some([255; 4]));
+            // Inverted colors, around it only; and back the other way round.
+            d.app.sel = Some(part);
+            d.tell(Ev::Picked(C_INVERT_SEL));
+            d.tell(Ev::Picked(C_INVERT));
+            assert_eq!(pixels::at(&all(d), 5, 5), Some(BLACK));
+            assert_eq!(pixels::at(&all(d), 30, 30), Some([255; 4]));
+            d.tell(Ev::Picked(C_INVERT_SEL));
+            assert_eq!(d.app.hole(), None);
+            assert_eq!(d.app.sel, Some(part));
+            d.tell(Ev::Picked(C_INVERT));
+            assert_eq!(pixels::at(&all(d), 30, 30), Some(BLACK));
+            // A press begins a new selection; turning the picture turns all of it.
+            d.tell(Ev::Picked(C_INVERT_SEL));
+            let (a, b) = (at(d, 30.0, 30.0), at(d, 40.0, 40.0));
+            d.drag(&[a, b]);
+            assert_eq!(d.app.hole(), None);
+            assert!(d.app.float.is_none());
+            d.tell(Ev::Picked(C_INVERT_SEL));
+            d.tell(Ev::Picked(C_ROTATE));
+            assert_eq!(d.app.img.size(), (NEW.1, NEW.0));
+        });
+        let mut p = Pixels {
+            width: 3,
+            height: 2,
+            data: vec![0; 24],
+        };
+        pixels::fill_rect(
+            &mut p,
+            PxRect {
+                left: 1,
+                top: -4,
+                right: 9,
+                bottom: 1,
+            },
+            [7; 4],
+        );
+        assert_eq!(pixels::at(&p, 0, 0), Some([0; 4]));
+        assert_eq!(pixels::at(&p, 2, 0), Some([7; 4]));
+        assert_eq!(pixels::at(&p, 2, 1), Some([0; 4]));
     }
 
     #[test]
