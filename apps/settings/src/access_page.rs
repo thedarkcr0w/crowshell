@@ -1,4 +1,6 @@
-//! Settings > Accessibility: text size, contrast themes, color filters, the text cursor and
+//! Settings > Accessibility: text size (of apps, and of title bars, menus, message boxes and
+//! tooltips: Windows 10's "Change only the text size"), contrast themes, color filters, the
+//! text cursor and
 //! the focus border, CrowShell's magnifier and on-screen keyboard, Narrator, signs for
 //! sounds, Sticky, Filter, Toggle and Mouse Keys with all their options and shortcuts (the
 //! "press Shift five times" box players turn off), and what Print Screen does
@@ -6,7 +8,9 @@
 
 use crow_config::Settings;
 use crow_config::magnifier::{Filter as Colors, Magnifier};
-use crow_win32::access::{self, CONTRAST, Filter, Flash, Keys, MouseSpeed, Prefs, bit};
+use crow_win32::access::{
+    self, CONTRAST, Filter, Flash, Keys, MouseSpeed, Part, PartText, Prefs, bit,
+};
 use crow_win32::magnify::{self, Command};
 use crow_win32::ownpage::{self, Own};
 use crow_win32::{Win, elevated};
@@ -389,6 +393,51 @@ const READER_MUCH: usize = 1030;
 /// Captions' colors, ten for each, then twenty for each other look.
 const COLOR: usize = 1100;
 const LOOK: usize = 1200;
+/// Part `i`'s smaller is `PART + 10 * i`, its bigger `+ 1`, bold `+ 2`.
+const PART: usize = 2000;
+/// All parts as Windows has them.
+const PARTS_USUAL: usize = 2100;
+
+/// The parts of windows whose text has a size of its own, and what they are called here.
+const PARTS: [(Part, char, &str); 6] = [
+    (Part::TitleBars, '\u{E737}', "Title bars"),
+    (Part::Menus, '\u{E700}', "Menus"),
+    (Part::MessageBoxes, '\u{E8BD}', "Message boxes"),
+    (Part::PaletteTitles, '\u{E737}', "Small title bars"),
+    (Part::Icons, '\u{E8A9}', "Icons' names"),
+    (Part::Tooltips, '\u{E946}', "Tooltips"),
+];
+
+/// "9 points, bold". (Pure; unit tested.)
+fn part_size(t: Option<PartText>) -> String {
+    match t {
+        None => "Windows doesn't say".into(),
+        Some(t) if t.bold => format!("{} points, bold", t.points),
+        Some(t) => format!("{} points", t.points),
+    }
+}
+
+/// What a click on part `i`'s buttons (`b`: 0 smaller, 1 bigger, 2 bold) makes of its text;
+/// `None`: nothing changes. (Pure; unit tested.)
+fn part_change(now: PartText, b: usize) -> Option<PartText> {
+    let (lo, hi) = access::POINTS;
+    let next = match b {
+        0 => PartText {
+            points: now.points.saturating_sub(1).clamp(lo, hi),
+            ..now
+        },
+        1 => PartText {
+            points: (now.points + 1).clamp(lo, hi),
+            ..now
+        },
+        2 => PartText {
+            bold: !now.bold,
+            ..now
+        },
+        _ => return None,
+    };
+    (next != now).then_some(next)
+}
 
 pub struct AccessPage {
     prefs: Prefs,
@@ -606,6 +655,39 @@ impl AccessPage {
             .with(vec![button("Open", POINTERS)]),
         );
         Group::new("Seeing", rows)
+    }
+
+    /// The text of other programs' title bars, menus, message boxes and the like.
+    fn parts(&self) -> Group {
+        let mut rows: Vec<Row> = PARTS
+            .iter()
+            .enumerate()
+            .map(|(i, (part, glyph, title))| {
+                let now = access::part_text(*part);
+                let row = Row::new(*glyph, *title, part_size(now));
+                let Some(now) = now else { return row };
+                let (lo, hi) = access::POINTS;
+                let mut b = Vec::new();
+                if now.points > lo {
+                    b.push(button("Smaller", PART + 10 * i));
+                }
+                if now.points < hi {
+                    b.push(button("Bigger", PART + 10 * i + 1));
+                }
+                b.push(choice("Bold", now.bold, PART + 10 * i + 2));
+                row.with(b)
+            })
+            .collect();
+        rows.push(
+            Row::new(
+                '\u{E777}',
+                "As Windows has them",
+                "9 points, not bold, everywhere",
+            )
+            .with(vec![button("Put back", PARTS_USUAL)]),
+        );
+        Group::new("Text of title bars and menus", rows)
+            .about("In other programs' windows; open ones follow when they draw again.")
     }
 
     fn helpers(&self) -> Group {
@@ -969,6 +1051,22 @@ impl AccessPage {
                 Some(None)
             }
             SWITCH..FLAG => self.flip(*ALL.get(id - SWITCH)?),
+            PARTS_USUAL => {
+                let usual = PartText {
+                    points: access::USUAL_POINTS,
+                    bold: false,
+                };
+                let r = PARTS
+                    .iter()
+                    .filter(|(p, _, _)| access::part_text(*p) != Some(usual))
+                    .try_for_each(|(p, _, _)| access::set_part_text(*p, usual));
+                Some(said(r))
+            }
+            PART..PARTS_USUAL => {
+                let (part, _, _) = PARTS.get((id - PART) / 10)?;
+                let to = part_change(access::part_text(*part)?, (id - PART) % 10)?;
+                Some(said(access::set_part_text(*part, to)))
+            }
             READER..READER_SPEED => owned::click(&NARRATOR_SWITCHES, id - READER),
             READER_SPEED..READER_MUCH => {
                 let v = at(&NARRATOR_SPEEDS, id, READER_SPEED)?;
@@ -1046,6 +1144,7 @@ impl Source for AccessPage {
     fn groups(&mut self) -> Vec<Group> {
         vec![
             self.seeing(),
+            self.parts(),
             self.helpers(),
             self.hearing(),
             self.captions(),
@@ -1100,6 +1199,8 @@ mod tests {
         assert!(FLAG + HELPERS.len() * EACH <= READER);
         assert!(READER + NARRATOR_SWITCHES.len() <= READER_SPEED);
         assert!(CAPTION_COLORS.len() < 10);
+        assert!(LOOK + CAPTION_LOOKS.len() * EACH <= PART);
+        assert!(PART + 10 * PARTS.len() <= PARTS_USUAL);
         for k in HELPERS {
             assert!(options(k).len() < EACH);
             // Each option is listed once.
@@ -1109,6 +1210,24 @@ mod tests {
             assert_eq!(bits.len(), options(k).len());
             assert!(!bits.contains(&bit::ON));
         }
+    }
+
+    #[test]
+    fn text_of_window_parts_changes_a_point_at_a_time() {
+        let t = |points, bold| PartText { points, bold };
+        assert_eq!(part_change(t(9, false), 0), Some(t(8, false)));
+        assert_eq!(part_change(t(9, false), 1), Some(t(10, false)));
+        assert_eq!(part_change(t(9, false), 2), Some(t(9, true)));
+        assert_eq!(part_change(t(9, true), 2), Some(t(9, false)));
+        assert_eq!(part_change(t(6, false), 0), None);
+        assert_eq!(part_change(t(24, false), 1), None);
+        assert_eq!(part_change(t(9, false), 3), None);
+        // A size beyond Windows' own is brought back into it.
+        assert_eq!(part_change(t(40, false), 0), Some(t(24, false)));
+        assert_eq!(part_change(t(2, false), 0), Some(t(6, false)));
+        assert_eq!(part_size(Some(t(9, true))), "9 points, bold");
+        assert_eq!(part_size(Some(t(11, false))), "11 points");
+        assert_eq!(part_size(None), "Windows doesn't say");
     }
 
     #[test]
@@ -1126,7 +1245,7 @@ mod tests {
         for open in [None, Some(Keys::Filter), Some(Keys::Mouse)] {
             p.open = open;
             let groups = p.groups();
-            assert_eq!(groups.len(), 7);
+            assert_eq!(groups.len(), 8);
             assert!(groups.iter().all(|g| !g.rows.is_empty()));
         }
     }
