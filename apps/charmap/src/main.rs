@@ -2,7 +2,8 @@
 //!
 //! Typing searches (a name, a code such as `20AC`, or a character). The arrows move, Enter
 //! copies, Shift+Enter types the character into the window behind, a double click collects
-//! characters in the line at the bottom.
+//! characters in the line at the bottom. Tab and Shift+Tab go between the search, the
+//! characters and the line; Alt+F chooses the font.
 //!
 //! ```text
 //! crowshell-charmap
@@ -82,6 +83,17 @@ enum Focus {
     Grid,
     Find,
     Text,
+}
+
+impl Focus {
+    /// Where Tab goes from here, or Shift+Tab.
+    fn tab(self, back: bool) -> Self {
+        match (self, back) {
+            (Self::Find, false) | (Self::Text, true) => Self::Grid,
+            (Self::Grid, false) | (Self::Find, true) => Self::Text,
+            (Self::Text, false) | (Self::Grid, true) => Self::Find,
+        }
+    }
 }
 
 /// The list of fonts, open.
@@ -849,12 +861,13 @@ impl Window {
             self.find.select_all();
             return true;
         }
+        // The font, as Windows' Alt+F goes to it.
+        if cx.mods.alt && vk == VK_F {
+            self.choose(cx.r);
+            return true;
+        }
         if vk == VK_TAB.0 {
-            self.focus = match self.focus {
-                Focus::Find => Focus::Grid,
-                Focus::Grid => Focus::Text,
-                Focus::Text => Focus::Find,
-            };
+            self.focus = self.focus.tab(cx.mods.shift);
             return true;
         }
         if vk == VK_ESCAPE.0 {
@@ -1022,6 +1035,16 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shift_tab_goes_back() {
+        for f in [Focus::Find, Focus::Grid, Focus::Text] {
+            assert_ne!(f.tab(false), f);
+            assert_eq!(f.tab(false).tab(true), f);
+        }
+        assert_eq!(Focus::Find.tab(false), Focus::Grid);
+        assert_eq!(Focus::Grid.tab(false), Focus::Text);
+    }
 
     #[test]
     fn shows_a_font_and_finds_in_it() {
