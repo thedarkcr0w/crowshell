@@ -233,6 +233,14 @@ impl Renderer {
 
     /// The picture in a `CF_DIB` (clipboard) block.
     pub fn decode_dib(&self, dib: &[u8]) -> Result<Pixels> {
+        self.decode_dib_within(dib, u32::MAX)
+    }
+
+    /// The picture in a `CF_DIB` block, made smaller where it is more than `most` pixels
+    /// either way. One that is to be made smaller and says it has more than
+    /// [`MOST_DIB_PIXELS`] is refused: run-length coded, a few bytes say a picture of
+    /// gigabytes, which WIC's decoder reads whole first.
+    pub fn decode_dib_within(&self, dib: &[u8], most: u32) -> Result<Pixels> {
         let wic = self.wic()?;
         let file = bmp_file(dib).ok_or_else(crow_win32::Error::empty)?;
         // SAFETY: `file` outlives the stream, which is released at the end of this block; all
@@ -248,9 +256,21 @@ impl Renderer {
             let frame = decoder.GetFrame(0)?;
             let (mut w, mut h) = (0, 0);
             frame.GetSize(&mut w, &mut h)?;
+            let source: IWICBitmapSource = match crate::fit_within((w, h), (most, most)) {
+                fit if fit == (w, h) => frame.cast()?,
+                _ if u64::from(w) * u64::from(h) > MOST_DIB_PIXELS => {
+                    return Err(crow_win32::Error::empty());
+                }
+                (fw, fh) => {
+                    let scaler = wic.CreateBitmapScaler()?;
+                    scaler.Initialize(&frame, fw, fh, WICBitmapInterpolationModeFant)?;
+                    (w, h) = (fw, fh);
+                    scaler.cast()?
+                }
+            };
             let c = wic.CreateFormatConverter()?;
             c.Initialize(
-                &frame,
+                &source,
                 &GUID_WICPixelFormat32bppPBGRA,
                 WICBitmapDitherTypeNone,
                 None,
@@ -388,6 +408,9 @@ pub fn on_white(data: &[u8]) -> Vec<u8> {
 }
 
 /// A bitmap file around a `CF_DIB` block.
+/// The most pixels a DIB that is made smaller as it is read may say it has (8192 square).
+pub const MOST_DIB_PIXELS: u64 = 8192 * 8192;
+
 fn bmp_file(dib: &[u8]) -> Option<Vec<u8>> {
     let word = |at: usize| Some(u32::from_le_bytes(dib.get(at..at + 4)?.try_into().ok()?));
     let header = word(0)?;

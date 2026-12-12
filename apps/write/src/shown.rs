@@ -52,13 +52,9 @@ fn key(p: &Picture) -> usize {
 pub fn decode(r: &Renderer, p: &Picture, most: u32) -> Option<Pixels> {
     match &p.kind {
         Kind::Png | Kind::Jpeg => r.decode_bytes(&p.data, most).ok(),
+        // Made smaller as it is read: a few bytes of it may say gigabytes.
         Kind::Kept(words) if words.starts_with("\\dibitmap") => {
-            let px = r.decode_dib(&p.data).ok()?;
-            let (w, h) = crow_render::fit_within((px.width, px.height), (most, most));
-            match (w, h) == (px.width, px.height) {
-                true => Some(px),
-                false => r.resized(&px, w, h, true).ok(),
-            }
+            r.decode_dib_within(&p.data, most).ok()
         }
         Kind::Kept(words) => {
             // A metafile: drawn at twice its size, which is sharp at any zoom one looks at.
@@ -288,5 +284,34 @@ mod tests {
             ..wmf
         };
         assert!(decode(&r, &mac, 100).is_none() && !mac.shown());
+    }
+
+    /// A DIB in a document that says it is 20,000 pixels square, in 1 KB (run-length coded):
+    /// not read whole (3 GB went to it); one of a size a page has is, as small as it is shown.
+    #[test]
+    fn a_vast_dib_is_never_in_memory_whole() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let dib = |side: u32| {
+            let mut dib = Vec::new();
+            for n in [40u32, side, side, 1 | 8 << 16, 1, 0, 0, 0, 0, 0] {
+                dib.extend(n.to_le_bytes());
+            }
+            dib.extend([0u8; 1024]);
+            dib.extend([0, 1]);
+            Picture {
+                data: dib.into(),
+                kind: Kind::Kept("\\dibitmap0".into()),
+                own: (side as i32, side as i32),
+                goal: (300_000, 300_000),
+                scale: (100, 100),
+            }
+        };
+        let before = crow_win32::process::current_memory().peak_working_set;
+        assert!(decode(&r, &dib(20_000), MOST).is_none());
+        let more = crow_win32::process::current_memory().peak_working_set - before;
+        assert!(more < 300 << 20, "{} MB more", more >> 20);
+        let px = decode(&r, &dib(3000), MOST).unwrap();
+        assert_eq!((px.width, px.height), (MOST, MOST));
     }
 }
