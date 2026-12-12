@@ -42,6 +42,8 @@ struct App {
     others: Vec<String>,
     /// The links it opens, and how it is told of one (`-- "%1"`).
     links: Vec<(String, String)>,
+    /// The class its notifications call it through (`ToastActivatorCLSID`).
+    toast: Option<String>,
 }
 
 /// An app that is installed.
@@ -93,6 +95,15 @@ pub fn program(id: &str) -> Option<String> {
     let p = f.dir.join(&f.app.exe).to_string_lossy().into_owned();
     // Not where that would start another app, or none (Windows' own in SystemApps).
     (find(&p)?.app.id == f.app.id).then_some(p)
+}
+
+/// Whether the packaged app with this id ("Name_id!App") is a desktop program, and the class
+/// it is called through when its notifications are clicked, as its manifest has them; `None`
+/// when it is not installed. Asks Windows: on a thread, and it needs COM.
+/// <https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-desktop-toastnotificationactivation>
+pub(crate) fn toast_activator(id: &str) -> Option<(bool, Option<String>)> {
+    let f = find(&format!(r"shell:AppsFolder\{id}"))?;
+    Some((f.app.desktop, f.app.toast))
 }
 
 /// What [`start`] (and so [`crate::shell::open`]) says of an app that only Explorer can open.
@@ -458,6 +469,8 @@ fn app(e: &XmlElement) -> Option<App> {
     // The one called as the program is comes first ("wsl.exe", not "bash.exe").
     let file = exe.rsplit('\\').next().unwrap_or(&exe);
     own.sort_by_key(|n| !n.eq_ignore_ascii_case(file));
+    let mut toast = below(e, ".//*[local-name()='ToastNotificationActivation']").into_iter();
+    let toast = toast.find_map(|t| attribute(&t, "ToastActivatorCLSID"));
     Some(App {
         id,
         exe,
@@ -465,6 +478,7 @@ fn app(e: &XmlElement) -> Option<App> {
         own,
         others,
         links,
+        toast,
     })
 }
 
@@ -504,6 +518,9 @@ mod tests {
           <uap5:AppExecutionAlias><uap5:ExecutionAlias Alias="claude-desktop.exe"/></uap5:AppExecutionAlias>
         </uap5:Extension>
         <uap3:Extension Category="windows.protocol"><uap3:Protocol Name="claude" Parameters="-- &quot;%1&quot;"/></uap3:Extension>
+        <desktop:Extension Category="windows.toastNotificationActivation">
+          <desktop:ToastNotificationActivation ToastActivatorCLSID="7a1c2bd3-0e54-4f2a-9d3b-5c6e7f8a9b0c"/>
+        </desktop:Extension>
       </Extensions>
     </Application>
     <Application Id="App" Executable="Terminal.exe" EntryPoint="Windows.FullTrustApplication">
@@ -525,6 +542,9 @@ mod tests {
         let _com = crate::com::init_mta();
         let v = apps(&format!("\u{feff}{MANIFEST}")).unwrap();
         assert_eq!(v[0].links, [("claude".into(), "-- \"%1\"".into())]);
+        let toast = v[0].toast.as_deref();
+        assert_eq!(toast, Some("7a1c2bd3-0e54-4f2a-9d3b-5c6e7f8a9b0c"));
+        assert!(v[1..].iter().all(|a| a.toast.is_none()));
         let names = |v: &[String]| v.join(",");
         let got: Vec<_> = v
             .iter()

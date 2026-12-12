@@ -29,16 +29,24 @@ pub struct Note {
     pub toast: Option<crate::toast::Toast>,
 }
 
-/// Finds out what the notifications do, as far as their apps' history tells.
+/// Finds out what the notifications do, as far as their apps' history tells, and leaves out
+/// what can't be done here ([`crate::toast::usable`]).
 pub fn attach(notes: &mut [Note]) {
+    use crate::toast::{self, Does};
     let mut apps: Vec<String> = notes.iter().map(|n| n.app_id.clone()).collect();
     apps.sort();
     apps.dedup();
     for app in apps.iter().filter(|a| !a.is_empty()) {
-        let toasts = crate::toast::of_app(app);
+        let toasts = toast::of_app(app);
+        // Asked once an app, and only of one whose buttons call it.
+        let mut callable = None;
         for n in notes.iter_mut().filter(|n| n.app_id == *app) {
-            let same = |t: &&crate::toast::Toast| t.title == n.title && t.body == n.body;
-            n.toast = toasts.iter().find(same).cloned();
+            let same = |t: &&toast::Toast| t.title == n.title && t.body == n.body;
+            n.toast = toasts.iter().find(same).cloned().map(|t| {
+                let calls = t.buttons.iter().any(|b| matches!(b.does, Does::App(_)));
+                let can = calls && *callable.get_or_insert_with(|| toast::callable(app));
+                toast::usable(t, can)
+            });
         }
     }
 }
@@ -152,5 +160,40 @@ mod tests {
             );
         }
         println!("event: {:?}", on_change(|| ()));
+        // Apps named here are asked too (`CROWSHELL_TOAST_APPS=MSEdge;Chrome`).
+        for app in std::env::var("CROWSHELL_TOAST_APPS")
+            .unwrap_or_default()
+            .split(';')
+        {
+            if !app.is_empty() {
+                println!("{app}: callable {}", crate::toast::callable(app));
+            }
+        }
+        // What their apps' history tells, and whether the apps can be called (nothing is).
+        let mut v = v.unwrap_or_default();
+        attach(&mut v);
+        let mut apps: Vec<&str> = v.iter().map(|n| n.app_id.as_str()).collect();
+        apps.sort();
+        apps.dedup();
+        for app in apps {
+            let of = v.iter().filter(|n| n.app_id == app);
+            let found = of.clone().filter(|n| n.toast.is_some()).count();
+            let kept = crate::toast::of_app(app);
+            let calls = |t: &crate::toast::Toast| {
+                let b = t.buttons.iter();
+                b.filter(|b| matches!(b.does, crate::toast::Does::App(_)))
+                    .count()
+            };
+            println!(
+                "{app}: {} shown, {found} found in its history of {}; buttons {:?}, inputs {:?}, \
+                 calling it {:?}; callable {}",
+                of.count(),
+                kept.len(),
+                kept.iter().map(|t| t.buttons.len()).collect::<Vec<_>>(),
+                kept.iter().map(|t| t.inputs.len()).collect::<Vec<_>>(),
+                kept.iter().map(calls).collect::<Vec<_>>(),
+                crate::toast::callable(app),
+            );
+        }
     }
 }
