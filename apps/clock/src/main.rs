@@ -528,8 +528,14 @@ impl Clock {
     }
 
     /// The alarms that came since they were looked at, and when, at a moment which is a
-    /// weekday and a time of day.
-    fn came_since(&self, now: u64, weekday: u32, s: u32) -> Vec<(usize, u64)> {
+    /// weekday and a time of day; clocks show `shown` (the minute of the day of a moment).
+    fn came_since(
+        &self,
+        now: u64,
+        weekday: u32,
+        s: u32,
+        shown: impl Fn(u64) -> Option<u32>,
+    ) -> Vec<(usize, u64)> {
         let last = |a: &Alarm| {
             let on = |d: u32| a.days == 0 || a.days >> (d % 7) & 1 == 1;
             let at = u32::from(a.at) * 60;
@@ -537,7 +543,15 @@ impl Clock {
                 true => on(weekday).then_some(s - at),
                 false => on(weekday + 6).then_some(s + 86_400 - at),
             };
-            now.checked_sub(ago?.into()).filter(|t| *t > self.looked)
+            // Counted back in what clocks show, which is an hour off over a night they are
+            // put forward or back.
+            let t = now.checked_sub(ago?.into())?;
+            let t = clock::at_minute_in(t, a.at.into(), &shown);
+            // When clocks are put back, the minute they show again rang the first time.
+            let again = [1800, 3600, 7200]
+                .iter()
+                .any(|d| t.checked_sub(*d).and_then(&shown) == Some(a.at.into()));
+            Some(t).filter(|t| *t > self.looked && *t <= now && !again)
         };
         let all = self.alarms.iter().enumerate().filter(|(_, a)| a.on);
         all.filter_map(|(i, a)| Some((i, last(a)?))).collect()
@@ -546,7 +560,7 @@ impl Clock {
     fn came_now(&self) -> Vec<(usize, u64)> {
         let t = clock::now();
         let day = clock::weekday(t.year(), t.month(), t.day());
-        self.came_since(unix(), day, seconds(&t))
+        self.came_since(unix(), day, seconds(&t), clock::shown_minute)
     }
 
     /// Rings the alarms that came. They are looked at once: not again when the clock is put
@@ -1773,26 +1787,80 @@ mod tests {
             on: true,
             ..Alarm::default()
         };
+        // Clocks that are not known to show anything.
+        let none = |_| None;
         // Every day at 7:00, on Mondays at 23:59, once at 6:50.
         c.alarms = vec![a(420, 127), a(1439, 1 << 1), a(410, 0)];
         let seven = 7 * 3600;
         c.looked = 10_000;
         // The second it is for, and a little later, on a Tuesday.
-        assert_eq!(c.came_since(10_010, 2, seven), [(0, 10_010)]);
-        assert_eq!(c.came_since(10_011, 2, seven + 1), [(0, 10_010)]);
-        assert!(c.came_since(10_011, 2, seven - 1).is_empty());
+        assert_eq!(c.came_since(10_010, 2, seven, none), [(0, 10_010)]);
+        assert_eq!(c.came_since(10_011, 2, seven + 1, none), [(0, 10_010)]);
+        assert!(c.came_since(10_011, 2, seven - 1, none).is_empty());
         // It rang; the clock is put back a second.
         c.looked = 10_011;
-        assert!(c.came_since(10_011, 2, seven).is_empty());
-        assert!(c.came_since(10_010, 2, seven - 1).is_empty());
-        assert!(c.came_since(10_012, 2, seven).len() == 1);
+        assert!(c.came_since(10_011, 2, seven, none).is_empty());
+        assert!(c.came_since(10_010, 2, seven - 1, none).is_empty());
+        assert!(c.came_since(10_012, 2, seven, none).len() == 1);
         // The PC slept from before midnight on.
         c.looked = 10_000;
         let now = 10_000 + 8 * 3600;
         let slept = [(0, now - 1800), (1, now - 1800 - 25_260), (2, now - 2400)];
-        assert_eq!(c.came_since(now, 2, seven + 1800), slept);
+        assert_eq!(c.came_since(now, 2, seven + 1800, none), slept);
         c.alarms[0].on = false;
-        assert!(c.came_since(now, 4, seven + 1800).len() == 1);
+        assert!(c.came_since(now, 4, seven + 1800, none).len() == 1);
+    }
+
+    /// The nights the clocks are put forward or back.
+    #[test]
+    fn alarms_when_the_clocks_change() {
+        let mut c = new();
+        let a = |at| Alarm {
+            at,
+            days: 127,
+            on: true,
+            ..Alarm::default()
+        };
+        // At 1:00 UTC on a Sunday (its moment 90_000), from 2:00 to 3:00 or from 3:00 to 2:00.
+        let change = 86_400 + 3600;
+        let utc = |h: u64, m: u64| 86_400 + h * 3600 + m * 60;
+        let zone = |forward: bool| {
+            move |t: u64| {
+                let ahead = if (t >= change) == forward { 7200 } else { 3600 };
+                Some(((t + ahead) / 60 % 1440) as u32)
+            }
+        };
+        let shows = |t: u64, ahead: u64| ((t + ahead) % 86_400) as u32;
+        let spring = zone(true);
+        // At 2:30, which is not shown that night, and at 7:00.
+        c.alarms = vec![a(150), a(420)];
+        // 3:05: not yet.
+        c.looked = utc(0, 55);
+        let now = utc(1, 5);
+        assert!(c.came_since(now, 0, shows(now, 7200), spring).is_empty());
+        // 3:35: half an hour after the jump.
+        c.looked = now;
+        let now = utc(1, 35);
+        assert_eq!(
+            c.came_since(now, 0, shows(now, 7200), spring),
+            [(0, utc(1, 30))]
+        );
+        // 7:00 is 7:00.
+        c.looked = utc(4, 59);
+        let now = utc(5, 0);
+        assert_eq!(c.came_since(now, 0, shows(now, 7200), spring), [(1, now)]);
+        // In the autumn 2:30 comes twice and rings once.
+        let autumn = zone(false);
+        c.looked = utc(0, 29);
+        let now = utc(0, 30);
+        assert_eq!(c.came_since(now, 0, shows(now, 7200), autumn), [(0, now)]);
+        c.looked = utc(1, 29);
+        let now = utc(1, 30);
+        assert!(c.came_since(now, 0, shows(now, 3600), autumn).is_empty());
+        // And 7:00 is 7:00.
+        c.looked = utc(5, 59);
+        let now = utc(6, 0);
+        assert_eq!(c.came_since(now, 0, shows(now, 3600), autumn), [(1, now)]);
     }
 
     #[test]
