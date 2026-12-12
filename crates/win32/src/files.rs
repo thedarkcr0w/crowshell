@@ -422,13 +422,18 @@ pub fn properties(owner: crate::Win, path: &str) -> bool {
 /// Watches one folder (not its subfolders) for added, removed, renamed or rewritten entries and
 /// posts `msg` to a window on each change, from a worker thread blocked in
 /// `WaitForMultipleObjects`. Stops and joins on drop. Changes may arrive in bursts; coalesce
-/// them on the window side.
+/// them on the window side. At most every [`Watch::EVERY_MS`] (what changes meanwhile comes
+/// with the next one): a program that makes ten thousand files would otherwise fill the
+/// window's queue, and what else is posted to it would be lost.
 pub struct Watch {
     stop: isize,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Watch {
+    /// How often a window hears of changes at most.
+    pub const EVERY_MS: u32 = 50;
+
     pub fn start(dir: &std::path::Path, win: crate::Win, msg: u32) -> crate::Result<Self> {
         use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
         use windows::Win32::Storage::FileSystem::{
@@ -436,7 +441,9 @@ impl Watch {
             FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
             FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
         };
-        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
+        use windows::Win32::System::Threading::{
+            CreateEventW, INFINITE, WaitForMultipleObjects, WaitForSingleObject,
+        };
 
         let w = crate::wide(&dir.to_string_lossy());
         // SAFETY: NUL-terminated path; the handle is closed by the worker when it ends.
@@ -475,6 +482,11 @@ impl Watch {
                         break; // stop signalled, or an error
                     }
                     win.post(msg, 0, 0);
+                    // A moment before the next one, unless it is to stop.
+                    // SAFETY: `stop` stays valid until this loop ends, as above.
+                    if unsafe { WaitForSingleObject(stop, Self::EVERY_MS) } == WAIT_OBJECT_0 {
+                        break;
+                    }
                     // SAFETY: re-arms the notification handle owned by this thread.
                     if unsafe { FindNextChangeNotification(change) }.is_err() {
                         break;

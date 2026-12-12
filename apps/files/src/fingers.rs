@@ -1159,3 +1159,101 @@ fn a_new_folder_while_a_filter_is_typed() {
     });
     h.end();
 }
+
+#[test]
+fn a_rename_undone_and_done_again() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("undo", &["a.txt", "b.txt"]);
+    h.click(row(0));
+    h.key(0x71);
+    h.text("c");
+    h.key(VK_RETURN.0);
+    h.with(VK_CONTROL.0, b'Z' as u16);
+    let dir = h.dir.clone();
+    h.look(move |app, _| {
+        assert!(dir.join("a.txt").is_file() && !dir.join("c.txt").exists());
+        assert_eq!(chosen(app), ["a.txt"]);
+    });
+    h.with(VK_CONTROL.0, b'Y' as u16);
+    let dir = h.dir.clone();
+    h.look(move |app, _| {
+        assert!(dir.join("c.txt").is_file());
+        assert_eq!(chosen(app), ["c.txt"]);
+    });
+    h.end();
+}
+
+#[test]
+fn ten_thousand_files() {
+    const N: usize = 10_000;
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("many", &["sub/"]);
+    for i in 0..N {
+        std::fs::write(h.dir.join(format!("f{i:05}.txt")), "x".repeat(i % 7)).unwrap();
+    }
+    let began = Rc::new(std::cell::Cell::new(std::time::Instant::now()));
+    let clock = move |h: &Hands, what: &'static str, most_ms: u128| {
+        let b = began.clone();
+        h.look(move |_, _| b.set(std::time::Instant::now()));
+        let b = began.clone();
+        (what, most_ms, b)
+    };
+    let took =
+        |h: &Hands,
+         (what, most, b): (&'static str, u128, Rc<std::cell::Cell<std::time::Instant>>)| {
+            h.look(move |_, _| {
+                let ms = b.get().elapsed().as_millis();
+                eprintln!("{what}: {ms} ms");
+                assert!(ms <= most, "{what} took {ms} ms");
+            });
+        };
+    let c = clock(&h, "read", 3000);
+    h.key(VK_F5.0);
+    took(&h, c);
+    h.look(|app, _| assert_eq!(app.model.view.len(), N + 1));
+    let c = clock(&h, "all", 1000);
+    h.with(VK_CONTROL.0, b'A' as u16);
+    took(&h, c);
+    h.look(|app, _| assert_eq!(app.model.selection().len(), N + 1));
+    let c = clock(&h, "end", 500);
+    h.key(VK_END.0);
+    h.post(WM_PAINT, 0, (0.0, 0.0));
+    took(&h, c);
+    h.look(|app, win| {
+        assert_eq!(chosen(app), [format!("f{:05}.txt", N - 1)]);
+        assert_eq!(app.model.scroll, app.model.max_scroll(App::size(win)));
+    });
+    let c = clock(&h, "filter", 1000);
+    h.text("9999");
+    took(&h, c);
+    h.look(|app, _| assert_eq!(shown(app), ["f09999.txt"]));
+    let c = clock(&h, "all again", 1000);
+    h.key(VK_ESCAPE.0);
+    took(&h, c);
+    let c = clock(&h, "by size", 1000);
+    h.look(|app, win| {
+        let cols = app.model.columns(App::size(win));
+        let r = cols.iter().find(|c| c.0 == crate::Sort::Size).unwrap().1;
+        let d = win.dpi();
+        let (x, y) = (
+            dpi::to_px(r.x + 20.0, d),
+            dpi::to_px(crate::COLS_Y + 15.0, d),
+        );
+        let at = (y as isize) << 16 | x as isize;
+        win.post(WM_LBUTTONDOWN, 1, at);
+        win.post(WM_LBUTTONUP, 0, at);
+    });
+    took(&h, c);
+    h.look(|app, _| {
+        assert_eq!(app.model.view.len(), N + 1);
+        assert_eq!(app.model.sort, crate::Sort::Size, "{:?}", app.model.sort);
+    });
+    // Into a folder and back: where one was.
+    h.key(VK_HOME.0);
+    h.key(VK_RETURN.0);
+    let c = clock(&h, "back", 1000);
+    h.key(VK_BACK.0);
+    took(&h, c);
+    h.look(|app, _| assert_eq!(chosen(app), ["sub"]));
+    h.end();
+}
