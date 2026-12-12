@@ -37,9 +37,10 @@ mod spectrum;
 mod store;
 mod stretch;
 mod subtitles;
+mod turns;
 mod visual;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::rc::Rc;
@@ -90,6 +91,8 @@ const T_HIDE: usize = 2;
 const T_SUBS: usize = 3;
 /// Time to sleep.
 const T_SLEEP: usize = 4;
+/// What was opened later need not wait any longer for what was opened before.
+const T_TURN: usize = 5;
 
 // What can be clicked.
 const NAV: u16 = 1;
@@ -367,9 +370,9 @@ struct Player {
     failures: usize,
     /// When files were opened last, from elsewhere.
     opened: Option<Instant>,
-    /// Files being read on threads to be played: how many were asked for, how many came, and
-    /// what came before its turn.
-    gathering: (u64, u64, BTreeMap<u64, Gathered>),
+    /// Files being read on threads to be played, and the last of them that was played.
+    gathering: turns::Turns<Gathered>,
+    played: Option<u64>,
     details: Option<Details>,
     /// The song whose details were changed.
     follow: Option<PathBuf>,
@@ -453,7 +456,8 @@ impl Player {
             stop_after: false,
             failures: 0,
             opened: None,
-            gathering: (0, 0, BTreeMap::new()),
+            gathering: Default::default(),
+            played: None,
             details: None,
             follow: None,
         })
@@ -700,8 +704,7 @@ impl Player {
     /// through, and one that is gone keeps whoever looks waiting for 20 s.
     fn gather(&mut self, files: &[PathBuf], add: bool, cx: &Cx<'_>) {
         let files = files.to_vec();
-        let n = self.gathering.0;
-        self.gathering.0 += 1;
+        let n = self.gathering.ask(Instant::now());
         cx.work(&self.news.0, move || {
             let mut all = Vec::new();
             for f in &files {
@@ -723,12 +726,31 @@ impl Player {
         });
     }
 
-    /// Songs that were read: in the order they were asked for, what the library knows of them
-    /// is played.
+    /// Songs that were read.
     fn gathered(&mut self, n: u64, songs: Vec<Song>, add: bool, cx: &Cx<'_>) {
-        self.gathering.2.insert(n, (songs, add));
-        while let Some((songs, add)) = self.gathering.2.remove(&self.gathering.1) {
-            self.gathering.1 += 1;
+        self.gathering.came(n, (songs, add));
+        self.take_turns(cx);
+    }
+
+    /// What was read is played, what the library knows of it: in the order it was asked for,
+    /// but what is read at once doesn't wait long for a share that doesn't answer. What was
+    /// to be played and comes after something opened later is not.
+    fn take_turns(&mut self, cx: &Cx<'_>) {
+        let (ready, wake) = self.gathering.ready(Instant::now());
+        match wake {
+            Some(at) => {
+                let ms = at.saturating_duration_since(Instant::now()).as_millis() + 1;
+                cx.timer(T_TURN, ms.clamp(1, 60_000) as u32);
+            }
+            None => cx.stop(T_TURN),
+        }
+        for (n, (songs, add)) in ready {
+            if !add {
+                if self.played.is_some_and(|p| p > n) {
+                    continue;
+                }
+                self.played = Some(n);
+            }
             let known = self.by_file();
             let songs: Vec<Rc<Song>> = songs
                 .into_iter()
@@ -754,7 +776,7 @@ impl Player {
         let more = self.opened.replace(Instant::now()).is_some_and(soon);
         // Not looked at here: whether one is a folder is known by its name.
         let plain = |f: &PathBuf| library::playable(f) && !library::is_list(f);
-        let playing = self.at.is_some() || self.gathering.0 > self.gathering.1;
+        let playing = self.at.is_some() || self.gathering.pending();
         self.gather(files, more && playing && files.iter().all(plain), cx);
     }
 
@@ -3039,6 +3061,10 @@ impl App for Player {
                     self.pause(cx);
                 }
                 self.note = Some("Stopped by the sleep timer".into());
+            }
+            Ev::Timer(T_TURN) => {
+                cx.stop(T_TURN);
+                self.take_turns(cx);
             }
             Ev::Timer(T_HIDE) => {
                 cx.stop(T_HIDE);
