@@ -139,7 +139,16 @@ const T_NOTE: usize = 4;
 
 /// What workers send back.
 enum Done {
-    Loaded(u64, Result<Loaded, String>, bool),
+    /// A file was read (or not: whether it is not there, and why); whether it was what was
+    /// kept of it, and then when its own file was written.
+    Loaded(
+        u64,
+        Result<Loaded, (bool, String)>,
+        bool,
+        Option<SystemTime>,
+    ),
+    /// When a file was written, as it was looked at.
+    Stamp(u64, PathBuf, Option<SystemTime>),
     Saved(u64, PathBuf, u64, Result<Option<SystemTime>, Failed>),
     Open(Vec<PathBuf>),
     SaveTo(u64, Option<PathBuf>, bool),
@@ -282,6 +291,12 @@ fn now() -> String {
 
 /// A diary, as Notepad always kept them: a file that begins with ".LOG" goes on with the time
 /// and date, and the caret after that.
+/// Whether a file can be looked at on the window's thread: of a network share that is gone, a
+/// drive that sleeps or a stick being pulled out Windows says nothing for 20 s and more.
+fn near(p: &Path) -> bool {
+    crow_win32::files::is_on_fixed_drive(&p.to_string_lossy())
+}
+
 fn log_entry(d: &mut Doc) {
     let n = d.text.len();
     let first = d.text.slice(0..d.text.floor(n.min(6)));
@@ -399,7 +414,8 @@ impl Notepad {
             kept: false,
         };
         for t in s.tabs {
-            if !t.stored && t.path.as_ref().is_none_or(|p| !p.is_file()) {
+            // One far away is not looked at now: it is read when it is shown.
+            if !t.stored && t.path.as_ref().is_none_or(|p| near(p) && !p.is_file()) {
                 continue;
             }
             let mut d = Doc::new(t.id);
@@ -442,8 +458,9 @@ impl Notepad {
 
     fn open(&mut self, cx: &mut Cx<'_>, path: &Path) {
         let mut path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let near = near(&path);
         // "notepad shopping" is the shopping.txt there is.
-        if path.extension().is_none() && path.try_exists().is_ok_and(|there| !there) {
+        if near && path.extension().is_none() && path.try_exists().is_ok_and(|there| !there) {
             let txt = path.with_extension("txt");
             if txt.is_file() {
                 path = txt;
@@ -462,8 +479,9 @@ impl Notepad {
         }
         let d = self.doc();
         d.path = Some(path.clone());
-        // One that can't be looked at is no new one.
-        if path.try_exists().unwrap_or(true) {
+        // One that can't be looked at is no new one. Far away, reading it says (a new one if
+        // it is not there).
+        if !near || path.try_exists().unwrap_or(true) {
             d.state = State::Asleep;
         }
         let id = d.id;
@@ -487,7 +505,7 @@ impl Notepad {
         // What is found yet is in the other one.
         self.search.fetch_add(1, Ordering::Relaxed);
         self.wake(cx);
-        self.doc().check_outside();
+        self.look_outside(cx);
         self.retitle(cx);
         self.keep_soon(cx);
         if self.find.open {
@@ -502,7 +520,7 @@ impl Notepad {
             return;
         }
         d.state = State::Loading;
-        let (id, stored) = (d.id, d.stored);
+        let (id, stored, own) = (d.id, d.stored, d.path.clone());
         let path = match (stored, dir) {
             (true, Some(dir)) => session::tab_file(&dir, id),
             _ => d.path.clone().unwrap_or_default(),
@@ -512,11 +530,31 @@ impl Notepad {
                 true => file::load_kept(&path),
                 false => file::load(&path),
             };
-            Some(Done::Loaded(id, r.map_err(|e| e.to_string()), stored))
+            let r = r.map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string()));
+            // Whether another program wrote its own file meanwhile.
+            let outside = own.filter(|_| stored).and_then(|p| file::stamp(&p));
+            Some(Done::Loaded(id, r, stored, outside))
         });
         if cx.win.is_none() {
             self.ready(cx);
         }
+    }
+
+    /// Whether another program wrote the file shown; one that may keep whoever looks waiting
+    /// (on a network share, a drive that sleeps) is looked at on a thread.
+    fn look_outside(&mut self, cx: &Cx<'_>) {
+        let d = &mut self.docs[self.active];
+        let Some(p) = d.path.clone().filter(|_| d.state == State::Ready) else {
+            return;
+        };
+        if near(&p) {
+            return d.check_outside();
+        }
+        let id = d.id;
+        cx.work(&self.done.0, move || {
+            let now = file::stamp(&p);
+            Some(Done::Stamp(id, p, now))
+        });
     }
 
     fn reload(&mut self, cx: &mut Cx<'_>) {
@@ -554,21 +592,15 @@ impl Notepad {
         if d.state != State::Ready {
             return;
         }
-        // Another program's changes are not written over before that was said.
-        if !busy && !d.changed_outside {
-            d.check_outside();
-            if d.changed_outside {
-                let text =
-                    "Not saved: another program changed this file. Save again to keep yours.";
-                return self.say(cx, text, true);
-            }
-        }
+        // Another program's changes are not written over before that was said: that is looked
+        // at where the file is written (a share that is gone keeps whoever looks waiting).
+        let read = d.stamp.filter(|_| !busy && !d.changed_outside);
         match d.path.clone() {
             Some(p) => {
                 if close {
                     self.closing = Some(id);
                 }
-                self.save_to(cx, id, p);
+                self.save_to(cx, id, p, read);
             }
             None => self.ask_where(cx, id, close),
         }
@@ -599,7 +631,8 @@ impl Notepad {
         });
     }
 
-    fn save_to(&mut self, cx: &mut Cx<'_>, id: u64, path: PathBuf) {
+    /// Writes a tab into `path`, unless that file was written since `read`.
+    fn save_to(&mut self, cx: &mut Cx<'_>, id: u64, path: PathBuf, read: Option<SystemTime>) {
         // Two would write into the same file at once.
         if self.saving.contains(&id) {
             self.again.retain(|a| a.0 != id);
@@ -614,7 +647,7 @@ impl Notepad {
         let (text, e, l, version) = (d.text.clone(), d.encoding, d.eol, d.version());
         self.saving.push(id);
         cx.work(&self.done.0, move || {
-            let r = file::save(&path, &text, e, l);
+            let r = file::save(&path, &text, e, l, read);
             Some(Done::Saved(id, path, version, r))
         });
     }
@@ -763,7 +796,7 @@ impl Notepad {
         }
         while let Ok(done) = self.done.1.try_recv() {
             match done {
-                Done::Loaded(id, r, stored) => {
+                Done::Loaded(id, r, stored, outside) => {
                     let active = self.docs[self.active].id == id;
                     let fresh = self.opened.contains(&id);
                     self.opened.retain(|o| *o != id);
@@ -776,23 +809,32 @@ impl Notepad {
                                 log_entry(d);
                             }
                             if stored {
-                                let now = || d.path.as_deref().and_then(file::stamp);
-                                d.stamp = known.or_else(now);
-                                d.check_outside();
+                                d.stamp = known.or(outside);
+                                d.outside(outside);
                             }
                         }
                         // It was read before: what there is stays.
-                        Err(e) if d.edits > 0 => {
+                        Err((_, e)) if d.edits > 0 => {
                             d.state = State::Ready;
                             self.say(cx, format!("This file can't be read again: {e}"), true);
                         }
-                        Err(e) => d.state = State::Failed(e),
+                        // Opened by its name and not there (far away, that is known only
+                        // now): a new one.
+                        Err((true, _)) if fresh && !stored => d.state = State::Ready,
+                        Err((_, e)) => d.state = State::Failed(e),
                     }
                     if active {
                         self.retitle(cx);
                         if self.find.open {
                             self.seek(cx, Go::Count);
                         }
+                    }
+                }
+                Done::Stamp(id, p, now) => {
+                    if let Some(d) = self.by_id(id)
+                        && d.path.as_ref() == Some(&p)
+                    {
+                        d.outside(now);
                     }
                 }
                 Done::Open(files) => {
@@ -804,7 +846,7 @@ impl Notepad {
                     if close {
                         self.closing = Some(id);
                     }
-                    self.save_to(cx, id, path);
+                    self.save_to(cx, id, path, None);
                 }
                 Done::SaveTo(_, None, _) => {}
                 Done::Saved(id, path, version, r) => self.saved(cx, id, path, version, r),
@@ -841,7 +883,7 @@ impl Notepad {
                 self.say(cx, "Saved", false);
                 self.keep_soon(cx);
                 if let Some(p) = again {
-                    self.save_to(cx, id, p);
+                    self.save_to(cx, id, p, None);
                 } else if close && !dirty {
                     return self.drop_tab(cx, id);
                 }
@@ -851,6 +893,13 @@ impl Notepad {
                 "Not saved: ANSI does not have all of these characters. Choose UTF-8 below.",
                 true,
             ),
+            Err(Failed::Changed(now)) => {
+                d.stamp = Some(now);
+                d.changed_outside = true;
+                let text =
+                    "Not saved: another program changed this file. Save again to keep yours.";
+                self.say(cx, text, true);
+            }
             Err(Failed::Io(e)) => {
                 let denied = e.kind() == std::io::ErrorKind::PermissionDenied;
                 let text = if denied && !crow_win32::elevation::elevated() {
@@ -1255,7 +1304,7 @@ impl Notepad {
             }
             c if (M_RECENT..M_RECENT + 50).contains(&c) => {
                 if let Some(p) = self.recent.get(c - M_RECENT).cloned() {
-                    if p.is_file() {
+                    if !near(&p) || p.is_file() {
                         self.open(cx, &p);
                     } else {
                         self.recent.remove(c - M_RECENT);
@@ -2044,7 +2093,7 @@ impl App for Notepad {
                 }
             }
             Ev::Dropped(files) => {
-                for p in files.iter().filter(|p| p.is_file()) {
+                for p in files.iter().filter(|p| !near(p) || p.is_file()) {
                     self.open(cx, p);
                 }
             }
@@ -2053,7 +2102,7 @@ impl App for Notepad {
             Ev::Focus(on) => {
                 self.focused = on;
                 if on {
-                    self.doc().check_outside();
+                    self.look_outside(cx);
                     self.wake_caret(cx);
                 } else {
                     cx.stop(T_BLINK);
