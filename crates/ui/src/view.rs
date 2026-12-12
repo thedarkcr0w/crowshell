@@ -79,6 +79,8 @@ pub struct Host<V: View> {
     at: (f32, f32),
     tracking: bool,
     opaque: bool,
+    /// The first half of a character that comes in two (an emoji).
+    halves: Halves,
 }
 
 impl<V: View> Host<V> {
@@ -96,6 +98,7 @@ impl<V: View> Host<V> {
             at: (-1.0, -1.0),
             tracking: false,
             opaque: false,
+            halves: Halves::default(),
         })
     }
 
@@ -167,6 +170,9 @@ impl<V: View> Host<V> {
 
 impl<V: View> WindowHandler for Host<V> {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        let Some(m) = self.halves.join(m) else {
+            return Some(0);
+        };
         let hits = &self.hits;
         let control = |x: f32, y: f32| hits.iter().any(|(r, _)| r.contains(x, y));
         if let Some(r) = self.caption.on_message(win, &m, control) {

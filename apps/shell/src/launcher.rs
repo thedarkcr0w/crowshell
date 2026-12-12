@@ -1420,6 +1420,8 @@ impl Model {
 
 /// The panel's window handler.
 pub struct Launcher {
+    /// The first half of a character that comes in two (an emoji).
+    halves: Halves,
     model: Model,
     rx: Receiver<Load>,
     /// For those that read the apps again.
@@ -1450,6 +1452,7 @@ impl Launcher {
         let (files_results, files_rx) = channel();
         Ok((
             Self {
+                halves: Halves::default(),
                 model: Model::new()?,
                 rx,
                 news: tx.clone(),
@@ -1893,6 +1896,9 @@ impl StartLoad {
 
 impl WindowHandler for Launcher {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        let Some(m) = self.halves.join(m) else {
+            return Some(0);
+        };
         match m.id {
             TOGGLE => {
                 if self.visible {

@@ -333,6 +333,8 @@ impl Model {
 }
 
 struct App {
+    /// The first half of a character that comes in two (an emoji).
+    halves: Halves,
     renderer: Renderer,
     st: Styles,
     model: Model,
@@ -514,6 +516,9 @@ fn elevate(tool: &str) -> crow_win32::Result<()> {
 
 impl WindowHandler for App {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        let Some(m) = self.halves.join(m) else {
+            return Some(0);
+        };
         let App { caption, model, .. } = self;
         let control = |x, y| model.hit(x, y).is_some();
         if let Some(r) = caption.on_message(win, &m, control) {
@@ -820,6 +825,7 @@ fn run(tool: usize, elevated: bool) -> crow_win32::Result<()> {
     let renderer = Renderer::new()?;
     let st = Styles::new(&renderer)?;
     let app = App {
+        halves: Halves::default(),
         caption: crow_ui::caption::Caption::new(&renderer, NAV_Y)?,
         renderer,
         st,

@@ -655,6 +655,8 @@ impl Model {
 }
 
 struct App {
+    /// The first half of a character that comes in two (an emoji).
+    halves: Halves,
     model: Model,
     surface: Option<Surface>,
     tracking: bool,
@@ -1461,6 +1463,9 @@ fn caption_hit(code: isize) -> Option<Hit> {
 
 impl WindowHandler for App {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        let Some(m) = self.halves.join(m) else {
+            return Some(0);
+        };
         if matches!(m.id, WM_KEYDOWN | WM_CHAR) && self.keyed(win, &m) {
             return Some(0);
         }
@@ -2016,6 +2021,7 @@ fn run(page: Option<Page>, device: Option<perf_page::Device>) -> crow_win32::Res
         model.perf.device = d;
     }
     let app = App {
+        halves: Halves::default(),
         model,
         surface: None,
         tracking: false,

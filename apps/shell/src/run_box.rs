@@ -197,6 +197,8 @@ enum Found {
 }
 
 pub struct RunBox {
+    /// The first half of a character that comes in two (an emoji).
+    halves: Halves,
     mailbox: Mailbox,
     dock: Option<Win>,
     renderer: Renderer,
@@ -230,6 +232,7 @@ impl RunBox {
     pub fn new(mailbox: Mailbox, dock: Option<Win>) -> crow_render::Result<Self> {
         let renderer = Renderer::new()?;
         Ok(Self {
+            halves: Halves::default(),
             st: kit::Styles::new(&renderer)?,
             renderer,
             mailbox,
@@ -568,6 +571,9 @@ impl RunBox {
 
 impl WindowHandler for RunBox {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        let Some(m) = self.halves.join(m) else {
+            return Some(0);
+        };
         match m.id {
             SHOW => self.show(win),
             FRAME => self.render(win),

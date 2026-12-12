@@ -212,6 +212,54 @@ impl Msg {
     }
 }
 
+/// A character outside the first plane (an emoji, some CJK) comes as two `WM_CHAR`s, a half
+/// of it (a UTF-16 surrogate) each. They are put together here: a window keeps one of these
+/// and lets every message through [`Halves::join`] first, so that `char::from_u32(wparam)`
+/// gets the whole character.
+/// <https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-char>
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Halves(Option<u16>);
+
+impl Halves {
+    /// The character a `WM_CHAR` unit makes: `None` for a first half (it waits for the
+    /// second) and for a second half without its first.
+    pub fn unit(&mut self, unit: u16) -> Option<char> {
+        match unit {
+            0xD800..0xDC00 => {
+                self.0 = Some(unit);
+                None
+            }
+            0xDC00..0xE000 => char::decode_utf16([self.0.take()?, unit]).next()?.ok(),
+            _ => {
+                self.0 = None;
+                char::from_u32(u32::from(unit))
+            }
+        }
+    }
+
+    /// The message as it is to be handled: a `WM_CHAR` of a half becomes one of the whole
+    /// character once both came, and is `None` until then (it is to be eaten). Other
+    /// messages are as they were.
+    pub fn join(&mut self, m: Msg) -> Option<Msg> {
+        if m.id != WM_CHAR {
+            return Some(m);
+        }
+        match m.wparam {
+            0xD800..0xE000 => {
+                let c = self.unit(m.wparam as u16)?;
+                Some(Msg {
+                    wparam: c as usize,
+                    ..m
+                })
+            }
+            _ => {
+                self.0 = None;
+                Some(m)
+            }
+        }
+    }
+}
+
 /// A message id shared between processes and windows by name (`RegisterWindowMessageW`).
 pub fn register(name: &str) -> u32 {
     let w = crate::wide(name);
@@ -372,5 +420,51 @@ mod tests {
             lparam: 1234,
         };
         assert_eq!(m.dpi_changed_rect(), None);
+    }
+
+    /// What a window handles of the `WM_CHAR`s Windows sends for a text.
+    fn typed(halves: &mut Halves, units: impl IntoIterator<Item = u16>) -> String {
+        let mut out = String::new();
+        for u in units {
+            let m = Msg {
+                id: WM_CHAR,
+                wparam: usize::from(u),
+                lparam: 1,
+            };
+            if let Some(m) = halves.join(m) {
+                out.extend(char::from_u32(m.wparam as u32));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn halves_of_a_character_are_joined() {
+        let mut h = Halves::default();
+        for text in ["😀", "a😀b", "𝄞 日本 𠀋", "👍🏽", "\u{10FFFF}", "e\u{301}"] {
+            assert_eq!(typed(&mut h, text.encode_utf16()), text);
+        }
+        // A half without its other one is no character.
+        assert_eq!(typed(&mut h, [0xDE00, 0x61]), "a");
+        assert_eq!(typed(&mut h, [0xD83D, 0x61, 0xDE00, 0x62]), "ab");
+        assert_eq!(typed(&mut h, [0xD83D, 0xD83D, 0xDE00]), "😀");
+        // Other messages go through, and do not part the halves.
+        let mut h = Halves::default();
+        let size = Msg {
+            id: WM_SIZE,
+            wparam: 0xD83D,
+            lparam: 7,
+        };
+        assert_eq!(typed(&mut h, [0xD83D]), "");
+        assert_eq!(
+            h.join(size).map(|m| (m.wparam, m.lparam)),
+            Some((0xD83D, 7))
+        );
+        assert_eq!(typed(&mut h, [0xDE00]), "😀");
+        // One unit at a time, as the helper gives it.
+        assert_eq!(h.unit(0xD83D), None);
+        assert_eq!(h.unit(0xDE00), Some('😀'));
+        assert_eq!(h.unit(u16::from(b'x')), Some('x'));
+        assert_eq!(h.unit(0xDE00), None);
     }
 }

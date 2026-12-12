@@ -3668,7 +3668,7 @@ struct App {
     /// Text of the name being changed on the desktop is being selected with the mouse.
     selecting_text: bool,
     /// The first half of a character typed outside the first plane (an emoji).
-    half: Option<u16>,
+    half: crow_win32::msg::Halves,
     /// They can only be moved around (the Recycle Bin): the mouse is captured.
     moving: bool,
     /// The kinds of documents "New" makes.
@@ -3772,7 +3772,7 @@ impl App {
             walls: None,
             measure: None,
             selecting_text: false,
-            half: None,
+            half: Default::default(),
             moving: false,
             desk_menu: Default::default(),
             desk_menu_wanted: false,
@@ -6157,27 +6157,12 @@ impl App {
 }
 
 impl WindowHandler for App {
-    fn on_message(&mut self, win: Win, mut m: Msg) -> Option<isize> {
+    fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
         // A character outside the first plane (an emoji) comes in two halves: it is handled
         // as one.
-        if m.id == WM_CHAR {
-            match m.wparam {
-                0xD800..0xDC00 => {
-                    self.half = Some(m.wparam as u16);
-                    return Some(0);
-                }
-                0xDC00..0xE000 => {
-                    let Some(high) = self.half.take() else {
-                        return Some(0);
-                    };
-                    match char::decode_utf16([high, m.wparam as u16]).next() {
-                        Some(Ok(c)) => m.wparam = c as usize,
-                        _ => return Some(0),
-                    }
-                }
-                _ => self.half = None,
-            }
-        }
+        let Some(m) = self.half.join(m) else {
+            return Some(0);
+        };
         if [
             WM_KEYDOWN,
             WM_SYSKEYDOWN,
