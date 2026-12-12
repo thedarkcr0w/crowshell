@@ -17,7 +17,10 @@
 //! `crowshell-photos [--quick] [pictures or folder]` (`--quick`, from Files: Space closes it
 //! again) and `crowshell-photos --snapshot out.png [picture]` (`CROWSHELL_SNAPSHOT_INFO=1`
 //! with the info card, `CROWSHELL_SNAPSHOT_PAGE=2` a page, `CROWSHELL_SNAPSHOT_ZOOM=1` zoomed, `CROWSHELL_SNAPSHOT_EDIT=1|some|ask`
-//! edited).
+//! edited, `CROWSHELL_SNAPSHOT_MENU=picture|slides` the menu).
+//!
+//! The slideshow's menu (right-click while it runs) pauses it, goes on or back, shuffles,
+//! loops or not, and has three speeds (`slides.rs`), as Windows Photo Viewer's did.
 //!
 //! E edits the picture (`editor.rs`): crop, turn, straighten, colors, size; it is saved as a
 //! copy beside it, or over it after a question.
@@ -36,6 +39,7 @@ mod editor;
 mod loader;
 mod lossless;
 mod model;
+mod slides;
 mod view;
 
 use std::path::{Path, PathBuf};
@@ -73,7 +77,6 @@ const T_SLIDES: usize = 5;
 /// Nothing was drawn for a while.
 const T_REST: usize = 6;
 
-const SLIDE_MS: u32 = 4000;
 /// How long the bars stay over a fullscreen picture after the mouse moved.
 const CHROME_MS: u32 = 2200;
 const NOTE_MS: u32 = 2600;
@@ -94,6 +97,15 @@ const MI_PROPERTIES: usize = 7;
 const MI_DELETE: usize = 8;
 const MI_EDIT: usize = 9;
 const MI_PRINT: usize = 10;
+/// The slideshow's menu.
+const MI_PAUSE: usize = 11;
+const MI_NEXT: usize = 12;
+const MI_BACK: usize = 13;
+const MI_SHUFFLE: usize = 14;
+const MI_LOOP: usize = 15;
+const MI_END: usize = 16;
+/// And one for each of `slides::SPEEDS`.
+const MI_SPEED: usize = 20;
 
 /// What a one-off worker sends back.
 enum Event {
@@ -141,7 +153,7 @@ struct App {
     placement: Option<Placement>,
     /// The pointer in DIPs, to tell a real move from a repeated message.
     pointer: (f32, f32),
-    slides: bool,
+    slides: slides::Slides,
     quick: bool,
     /// The picture whose details were asked for.
     detailed: Option<PathBuf>,
@@ -193,8 +205,8 @@ impl App {
         self.detailed = None;
         self.look(win, false);
         self.play(win);
-        if self.slides {
-            win.set_timer(T_SLIDES, SLIDE_MS);
+        if self.slides.on && !self.slides.paused {
+            win.set_timer(T_SLIDES, self.slides.ms());
         }
         self.refresh(win);
     }
@@ -428,10 +440,11 @@ impl App {
     }
 
     fn set_slides(&mut self, win: Win, on: bool) {
-        self.slides = on;
+        self.slides.on = on;
         if on {
+            self.slides.start();
             self.model.chrome = false;
-            win.set_timer(T_SLIDES, SLIDE_MS);
+            win.set_timer(T_SLIDES, self.slides.ms());
         } else {
             win.kill_timer(T_SLIDES);
         }
@@ -683,7 +696,7 @@ impl App {
         }
     }
 
-    /// The picture's menu, at a screen point.
+    /// The picture's menu, at a screen point; while the slideshow runs, the slideshow's.
     fn open_menu(&mut self, win: Win, at: (i32, i32)) {
         if self.model.current().is_none() {
             return;
@@ -694,28 +707,8 @@ impl App {
         let Some((w, _, mailbox)) = &self.menu else {
             return;
         };
-        use menu::Entry::{Item, Separator};
-        let item = |id, glyph, label: &str, danger| Item {
-            id,
-            glyph,
-            label: label.into(),
-            danger,
-        };
         *mailbox.borrow_mut() = Some(menu::Request {
-            entries: vec![
-                item(MI_COPY, '\u{E8C8}', "Copy\tCtrl+C", false),
-                item(MI_COPY_PATH, '\u{E71B}', "Copy path", false),
-                item(MI_SHOW, '\u{E838}', "Show in Files", false),
-                item(MI_OPEN_WITH, '\u{E7AC}', "Open with…", false),
-                Separator,
-                item(MI_EDIT, '\u{E70F}', "Edit\tE", false),
-                item(MI_PRINT, '\u{E749}', "Print…\tCtrl+P", false),
-                item(MI_SLIDES, '\u{E786}', "Slideshow", false),
-                item(MI_WALLPAPER, '\u{E771}', "Set as wallpaper", false),
-                item(MI_PROPERTIES, '\u{E946}', "Properties\tAlt+Enter", false),
-                Separator,
-                item(MI_DELETE, '\u{E74D}', "Delete (to Recycle Bin)", true),
-            ],
+            entries: menu_entries(self.slides.on.then_some(&self.slides)),
             at,
             placement: menu::Placement::AtCursor,
             reply_to: win,
@@ -767,7 +760,35 @@ impl App {
                 }
             }
             MI_DELETE => self.delete(win),
+            MI_PAUSE => {
+                self.slides.paused = !self.slides.paused;
+                if self.slides.paused {
+                    win.kill_timer(T_SLIDES);
+                    self.note(win, "Slideshow paused", false);
+                } else {
+                    win.set_timer(T_SLIDES, self.slides.ms());
+                }
+            }
+            MI_NEXT => self.next_slide(win),
+            MI_BACK => self.prev(win),
+            MI_SHUFFLE => self.slides.set_shuffle(!self.slides.shuffle),
+            MI_LOOP => self.slides.looping = !self.slides.looping,
+            MI_END => self.set_fullscreen(win, false),
+            _ if (MI_SPEED..MI_SPEED + slides::SPEEDS.len()).contains(&id) => {
+                self.slides.speed = id - MI_SPEED;
+                if self.slides.on && !self.slides.paused {
+                    win.set_timer(T_SLIDES, self.slides.ms());
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// The slideshow's next picture; at the end of one that doesn't loop, it is over.
+    fn next_slide(&mut self, win: Win) {
+        match self.slides.next(self.model.index, self.model.pics.len()) {
+            Some(i) => self.go(win, i),
+            None => self.set_fullscreen(win, false),
         }
     }
 
@@ -1020,10 +1041,7 @@ impl App {
                     s.trim();
                 }
             }
-            T_SLIDES => {
-                let last = self.model.index + 1 >= self.model.pics.len();
-                self.go(win, if last { 0 } else { self.model.index + 1 });
-            }
+            T_SLIDES => self.next_slide(win),
             _ => {}
         }
     }
@@ -1277,6 +1295,60 @@ fn details(p: &Path) -> Vec<(&'static str, String)> {
     v
 }
 
+/// The picture's menu, or with a slideshow the slideshow's, as Windows Photo Viewer had it.
+fn menu_entries(slides: Option<&slides::Slides>) -> Vec<menu::Entry> {
+    use menu::Entry::{Header, Item, Rich, Separator};
+    let item = |id, glyph, label: &str, danger| Item {
+        id,
+        glyph,
+        label: label.into(),
+        danger,
+    };
+    let mark = |id, label: &str, checked| Rich {
+        id,
+        glyph: '\0',
+        picture: None,
+        label: label.into(),
+        checked,
+        enabled: true,
+    };
+    let Some(s) = slides else {
+        return vec![
+            item(MI_COPY, '\u{E8C8}', "Copy\tCtrl+C", false),
+            item(MI_COPY_PATH, '\u{E71B}', "Copy path", false),
+            item(MI_SHOW, '\u{E838}', "Show in Files", false),
+            item(MI_OPEN_WITH, '\u{E7AC}', "Open with…", false),
+            Separator,
+            item(MI_EDIT, '\u{E70F}', "Edit\tE", false),
+            item(MI_PRINT, '\u{E749}', "Print…\tCtrl+P", false),
+            item(MI_SLIDES, '\u{E786}', "Slideshow", false),
+            item(MI_WALLPAPER, '\u{E771}', "Set as wallpaper", false),
+            item(MI_PROPERTIES, '\u{E946}', "Properties\tAlt+Enter", false),
+            Separator,
+            item(MI_DELETE, '\u{E74D}', "Delete (to Recycle Bin)", true),
+        ];
+    };
+    let mut v = vec![
+        match s.paused {
+            true => item(MI_PAUSE, '\u{E768}', "Play", false),
+            false => item(MI_PAUSE, '\u{E769}', "Pause", false),
+        },
+        item(MI_NEXT, '\u{E72A}', "Next\tRight", false),
+        item(MI_BACK, '\u{E72B}', "Back\tLeft", false),
+        Separator,
+        mark(MI_SHUFFLE, "Shuffle", s.shuffle),
+        mark(MI_LOOP, "Loop", s.looping),
+        Separator,
+        Header("Slideshow speed".into()),
+    ];
+    for (i, (name, _)) in slides::SPEEDS.iter().enumerate() {
+        v.push(mark(MI_SPEED + i, name, s.speed == i));
+    }
+    v.push(Separator);
+    v.push(item(MI_END, '\u{E711}', "Exit slideshow\tEsc", false));
+    v
+}
+
 fn create_menu() -> crow_win32::Result<(Window, WindowClass, menu::Mailbox)> {
     let class = WindowClass::register(MENU_CLASS)?;
     let mailbox: menu::Mailbox = Default::default();
@@ -1349,7 +1421,7 @@ fn run(args: &[String], quick: bool) -> crow_win32::Result<()> {
         dragging: false,
         placement: None,
         pointer: (0.0, 0.0),
-        slides: false,
+        slides: Default::default(),
         quick,
         detailed: None,
         stamp: None,
@@ -1373,6 +1445,15 @@ fn snapshot(out: &str, path: &Path) -> crow_win32::Result<()> {
     let d = var("CROWSHELL_SNAPSHOT_DPI")
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(dpi::system_dpi);
+    // The menu by itself: `picture`, or the slideshow's.
+    if let Some(which) = var("CROWSHELL_SNAPSHOT_MENU") {
+        let mut s = slides::Slides::default();
+        (s.shuffle, s.speed) = (true, 2);
+        let slides = (which == "slides").then_some(&s);
+        crow_ui::menu::snapshot_of(out, menu_entries(slides), None)?;
+        println!("photos menu snapshot {out}");
+        return Ok(());
+    }
     let size = crow_ui::snapshot_size(SNAPSHOT_SIZE);
     let mut m = Model::new()?;
     (m.smooth, m.opaque) = (false, true);
