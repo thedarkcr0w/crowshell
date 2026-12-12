@@ -3774,6 +3774,24 @@ impl App for Paint {
         }
     }
 
+    /// Tab goes through the ribbon's tools, shapes and colors and the zoom's buttons, as
+    /// in Windows 11's Paint; not while a card is open or text typed, which have their own.
+    fn tabs(&self) -> bool {
+        let typing = matches!(
+            &self.float,
+            Some(Float {
+                kind: What::Text(_),
+                ..
+            })
+        );
+        matches!(self.over, Over::None) && !typing
+    }
+
+    /// Not the picture, its grips and the sliders: Enter would draw or drag there.
+    fn stops(&self, id: Id) -> bool {
+        !matches!(id, SHEET | SIZER | ZOOM | CARD | SV | HUE | (GRIP, _))
+    }
+
     fn cursor(&self, x: f32, y: f32, over: Option<Id>) -> Cursor {
         let pan = matches!(self.drag, Drag::Pan(..)) || self.space;
         let way = |g: (u8, u8)| match g {
@@ -4480,6 +4498,31 @@ mod tests {
             d.mods.alt = true;
             assert!(!d.tell(Ev::Key(0x45)));
             d.mods.alt = false;
+        });
+    }
+
+    #[test]
+    fn tab_goes_through_the_ribbon_not_the_picture() {
+        with(|d| {
+            let _ = d.draw();
+            let all = d.stops();
+            for id in [FILE, (TOOL, 0), (SHAPE, 0), (COLOR, 1), (PALETTE, 0), EDIT] {
+                assert!(all.contains(&id), "{id:?} in {all:?}");
+            }
+            let passed = |id: &Id| matches!(*id, SHEET | SIZER | ZOOM | (GRIP, _));
+            assert!(!all.iter().any(passed), "{all:?}");
+            // A card, and text being typed, have Tab to themselves.
+            d.tell(Ev::Picked(C_RESIZE));
+            let _ = d.draw();
+            assert!(d.stops().is_empty());
+            d.tell(Ev::Key(VK_ESCAPE.0));
+            let _ = d.draw();
+            assert!(!d.stops().is_empty());
+            d.app.tool = Tool::Text;
+            let a = at(d, 40.0, 40.0);
+            d.drag(&[a, a]);
+            let _ = d.draw();
+            assert!(d.stops().is_empty());
         });
     }
 
