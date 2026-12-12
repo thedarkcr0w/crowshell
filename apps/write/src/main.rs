@@ -720,9 +720,13 @@ impl Write {
         cx.work(&self.done.0, move || {
             let r = Renderer::new().map_err(|e| e.to_string());
             let p = r.and_then(|r| {
+                // As large as a picture file may be; one that only says it is huge is refused.
                 let px = r
-                    .decode_dib(&dib)
-                    .map_err(|_| "The picture on the clipboard can't be read")?;
+                    .decode_dib_within(&dib, 16_384)
+                    .map_err(|e| match e.message() {
+                        m if m.is_empty() => "The picture on the clipboard can't be read".into(),
+                        m => format!("The picture on the clipboard can't be pasted: {m}"),
+                    })?;
                 let png = r.encode_picture(&px, "png").map_err(|e| e.to_string())?;
                 Picture::of(png, page::ROOM).ok_or_else(|| "The picture can't be read".into())
             });

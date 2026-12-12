@@ -2149,8 +2149,10 @@ impl Paint {
         {
             return self.type_text(cx, &t.replace("\r\n", "\n").replace('\r', "\n"));
         }
-        // A table is on the clipboard as a text and as a picture: here it is the picture.
-        match crow_win32::clipboard::get_dib(win).map(|d| cx.r.decode_dib(&d)) {
+        // A table is on the clipboard as a text and as a picture: here it is the picture. No
+        // larger than a picture here can be; one that only says it is huge is refused.
+        let picture = |d: Vec<u8>| cx.r.decode_dib_within(&d, MAX_SIDE);
+        match crow_win32::clipboard::get_dib(win).map(picture) {
             Some(Ok(p)) => self.paste(cx.r, &p),
             Some(Err(e)) => self.say(cx, format!("Can't paste it: {}", e.message()), true),
             None if text().is_some() => {
