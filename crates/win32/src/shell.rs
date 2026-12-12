@@ -446,6 +446,19 @@ pub fn console(file: &str) -> crate::Result<()> {
     execute(w!("open"), &program, &format!("\"{file}\""), QUIET)
 }
 
+/// Runs one of Windows' own programs of System32 ("colorcpl.exe") itself, where [`run`] would
+/// show what CrowShell has in its place: for what is offered as Windows' own. Never Explorer.
+pub fn windows_own(file: &str, args: &str) -> crate::Result<()> {
+    let program = crate::elevated::system32(file);
+    if crate::explorerless::is_explorer(&program) {
+        return Err(crate::Error::new(
+            windows::Win32::Foundation::E_INVALIDARG,
+            "Explorer is started only for Windows' desktop",
+        ));
+    }
+    execute(w!("open"), &program, args, QUIET)
+}
+
 /// Starts Explorer, which becomes the shell when there is no other desktop. Only for a user who
 /// asked for Windows' desktop: [`open`] and [`run`] never start it.
 pub fn start_explorer() -> crate::Result<()> {
