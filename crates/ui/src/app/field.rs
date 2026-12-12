@@ -321,8 +321,13 @@ impl Field {
 
     /// The mouse moved; whether that selects.
     pub fn moved(&mut self, x: f32, cx: &Cx<'_>) -> bool {
+        self.moved_in(x, cx, &cx.st.body)
+    }
+
+    /// The same for a field drawn in a style of its own.
+    pub fn moved_in(&mut self, x: f32, cx: &Cx<'_>, style: &TextStyle) -> bool {
         if self.dragging {
-            self.caret = self.at(x, cx.r, &cx.st.body);
+            self.caret = self.at(x, cx.r, style);
         }
         self.dragging
     }
@@ -333,6 +338,21 @@ impl Field {
 
     /// Draws the field into `r`. `hint` stands in for the text while there is none.
     pub fn draw(&mut self, ui: &mut Ui<'_, '_>, r: Rect, id: Id, focused: bool, hint: &str) {
+        let st = ui.st;
+        self.draw_in(ui, r, id, focused, hint, &st.body);
+    }
+
+    /// The same, with the text in a style of its own (the hint stays as it is); presses and
+    /// moves go to [`Field::press_in`] and [`Field::moved_in`] with that style.
+    pub fn draw_in(
+        &mut self,
+        ui: &mut Ui<'_, '_>,
+        r: Rect,
+        id: Id,
+        focused: bool,
+        hint: &str,
+        style: &TextStyle,
+    ) {
         ui.c.fill_round_rect(r, 7.0, Color::rgba(0, 0, 0, 0.25));
         let edge = if focused {
             ACCENT
@@ -347,7 +367,7 @@ impl Field {
             let at = Rect::new(area.x + 3.0, area.y, area.w - 3.0, area.h);
             ui.text(hint, &st.body, at, FAINT);
         }
-        self.paint(ui, area, &st.body, focused, false);
+        self.paint(ui, area, style, focused, false);
     }
 
     /// Draws only the text, its selection and the caret, from the left or (`right`) the right
