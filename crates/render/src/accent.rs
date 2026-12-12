@@ -17,13 +17,20 @@ const fn pack((r, g, b): (u8, u8, u8)) -> u32 {
 }
 
 /// Dark enough for white text on it, and light enough to be seen on the dark of a window: a
-/// switch that is on, a slider, the frame of what is typed in.
+/// switch that is on, a slider, the frame of what is typed in. A gray has no hue to stand out
+/// by, so it is lifted further: what is chosen (a faint wash of it) differs from the gray of
+/// what is not.
 fn readable((r, g, b): (u8, u8, u8)) -> (u8, u8, u8) {
     const MOST: f32 = 168.0;
     const LEAST: f32 = 80.0;
+    const LEAST_GRAY: f32 = 160.0;
+    let (hi, lo) = (r.max(g).max(b), r.min(g).min(b));
+    // Parts that are apart by 96 of 255 are color enough.
+    let colorful = (f32::from(hi - lo) / 96.0).min(1.0);
+    let least = LEAST_GRAY - (LEAST_GRAY - LEAST) * colorful;
     let light = 0.30 * f32::from(r) + 0.59 * f32::from(g) + 0.11 * f32::from(b);
     let dim = (MOST / light.max(1.0)).min(1.0);
-    let lift = ((LEAST - light) / (255.0 - light)).max(0.0);
+    let lift = ((least - light) / (255.0 - light)).max(0.0);
     let part = |v: u8| {
         let v = f32::from(v) * dim;
         (v + (255.0 - v) * lift) as u8
@@ -69,6 +76,18 @@ mod tests {
         // And none is lost in the dark.
         set(Some((0, 0, 0)));
         assert!(get().0 > 70 && get().0 == get().2);
+        // Windows' grays (Storm, Steel...) are as light as white is made dark.
+        for gray in [(0x4c, 0x4a, 0x48), (0x76, 0x76, 0x76), (10, 10, 32)] {
+            set(Some(gray));
+            let (r, g, b) = get();
+            let light = 0.30 * f32::from(r) + 0.59 * f32::from(g) + 0.11 * f32::from(b);
+            assert!(light > 140.0, "{gray:?}: {:?}", get());
+        }
+        // A color of its own keeps it.
+        set(Some((10, 132, 255)));
+        assert_eq!(get(), (10, 132, 255));
+        set(Some((235, 61, 61)));
+        assert_eq!(get(), (235, 61, 61));
         set(Some((0, 0, 255)));
         assert!(get().2 == 255 && get().0 < 90);
         set(None);
