@@ -902,6 +902,27 @@ impl View for Panel {
         }
     }
 
+    /// Not a slider: a press puts it where the pointer is. Nor the items of a list, which
+    /// are many.
+    fn stops(&self, id: Id) -> bool {
+        !matches!(id, Id::Slide(_) | Id::Item(_))
+    }
+
+    fn tabbed(&mut self, id: Id, _cx: &Cx<'_>) -> bool {
+        self.focus = None;
+        match id {
+            Id::Text(i) => {
+                self.focus = Some(i);
+                if let Some(f) = self.field(i) {
+                    f.select_all();
+                }
+                true
+            }
+            Id::Search => self.list.is_some(),
+            _ => false,
+        }
+    }
+
     fn key(&mut self, vk: u16, ctrl: bool, shift: bool, cx: &Cx<'_>) -> bool {
         if vk == VK_ESCAPE.0 {
             if self.list.take().is_some() {
