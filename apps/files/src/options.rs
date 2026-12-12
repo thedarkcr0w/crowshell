@@ -141,6 +141,9 @@ pub struct Options {
     pub tree: bool,
     /// The tree opens down to the folder shown.
     pub expand_open: bool,
+    /// The preview pane shows what Windows' previewers draw (fonts, PDFs, mail, films). Off:
+    /// they run in another program, and one that hangs holds Files' window up too.
+    pub previewers: bool,
     /// The preview pane is open.
     pub preview: bool,
     /// Columns of other widths than they begin with.
@@ -170,6 +173,7 @@ impl Default for Options {
             back_key: false,
             tree: false,
             expand_open: false,
+            previewers: false,
             preview: false,
             widths: Vec::new(),
         }
@@ -177,7 +181,7 @@ impl Default for Options {
 }
 
 /// The switches: what each says, and more about it.
-pub const SWITCHES: [(&str, &str); 17] = [
+pub const SWITCHES: [(&str, &str); 18] = [
     (
         "Folders first",
         "Folders come before files, however they are sorted.",
@@ -243,6 +247,10 @@ pub const SWITCHES: [(&str, &str); 17] = [
         "Expand to open folder",
         "With the tree: it opens down to the folder shown.",
     ),
+    (
+        "Windows' previewers in the preview pane",
+        "Fonts, PDFs, mail and films as Windows' own previewers show them, where one is installed.",
+    ),
 ];
 
 impl Options {
@@ -265,6 +273,7 @@ impl Options {
             14 => &mut self.back_key,
             15 => &mut self.tree,
             16 => &mut self.expand_open,
+            17 => &mut self.previewers,
             _ => return None,
         })
     }

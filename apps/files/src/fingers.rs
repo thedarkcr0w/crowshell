@@ -1674,7 +1674,10 @@ fn a_font_is_shown_by_its_preview_handler() {
     let h = Hands::new("handler", &["a.txt", "b.ttf"]);
     let font = h.dir.join("b.ttf");
     std::fs::copy(r"C:\Windows\Fonts\arial.ttf", &font).unwrap();
-    h.look(|app, _| app.model.preview_on = true);
+    h.look(|app, _| {
+        app.model.preview_on = true;
+        app.model.options.previewers = true;
+    });
     h.click(row(1));
     h.post(WM_PAINT, 0, (0.0, 0.0));
     let f = font.clone();

@@ -22,7 +22,8 @@ impl App {
     /// Shows the selection with its handler, or hides the handler's window. At paint time,
     /// after the preview was read; `size` is the client's in DIPs.
     pub(crate) fn rich_preview(&mut self, win: Win, size: (f32, f32)) {
-        let wanted = match self.model.preview_shown() {
+        let on = self.model.options.previewers;
+        let wanted = match on && self.model.preview_shown() {
             true => self
                 .model
                 .preview
