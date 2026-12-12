@@ -65,19 +65,30 @@ pub struct AutoHide {
     class: Option<WindowClass>,
 }
 
+/// The dock that was out is under an app that fills its display: it is in again, as if the
+/// pointer had left it (pure; unit tested).
+fn gone_under(out: Option<usize>, covered: impl Fn(usize) -> bool) -> bool {
+    out.is_some_and(covered)
+}
+
 impl App {
     /// Whether the docks hide at all.
     pub(crate) fn hides(&self) -> bool {
         self.settings.autohide && self.measure.is_none()
     }
 
-    /// Whether the dock of this number is not on the screen now.
-    pub(crate) fn is_away(&self, number: usize) -> bool {
+    /// Whether an app fills the display of the dock of this number.
+    fn dock_covered(&self, number: usize) -> bool {
         let mon = match number {
             0 => self.mon,
             n => self.mirrors.get(n - 1).map(|m| m.mon),
         };
-        self.is_covered(mon.map(|m| m.monitor)) || (self.hides() && self.hide.out != Some(number))
+        self.is_covered(mon.map(|m| m.monitor))
+    }
+
+    /// Whether the dock of this number is not on the screen now.
+    pub(crate) fn is_away(&self, number: usize) -> bool {
+        self.dock_covered(number) || (self.hides() && self.hide.out != Some(number))
     }
 
     /// Shows the docks that are to be on the screen and hides the others; puts the strips
@@ -86,6 +97,14 @@ impl App {
         let on = self.hides();
         if on != self.hide.on {
             self.hide.on = on;
+            self.hide.out = None;
+            self.hide.slide = None;
+            win.kill_timer(TIMER_HIDE);
+            win.kill_timer(TIMER_SLIDE);
+            self.present(255, 0);
+        }
+        if gone_under(self.hide.out, |n| self.dock_covered(n)) {
+            // Nothing looks every moment whether a dock under a game is still used.
             self.hide.out = None;
             self.hide.slide = None;
             win.kill_timer(TIMER_HIDE);
@@ -280,5 +299,20 @@ impl App {
 
     pub(crate) fn drop_strips(&mut self) {
         self.hide.strips.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dock_out_under_a_game_goes_in() {
+        let game_on = |d: usize| move |n: usize| n == d;
+        assert!(gone_under(Some(0), game_on(0)));
+        assert!(gone_under(Some(2), game_on(2)));
+        // A game on another display, or no dock out: nothing changes.
+        assert!(!gone_under(Some(1), game_on(0)));
+        assert!(!gone_under(None, game_on(0)));
     }
 }
