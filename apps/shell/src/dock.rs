@@ -179,6 +179,10 @@ pub struct Dock {
     /// Those of the last time, until they are wanted.
     kept: HashMap<String, kept::Item>,
     icon_px: u32,
+    /// Apps whose files are far away (a network share, a stick), whose icons are to be read
+    /// on a thread: (key, file). And those being read, which have one for now.
+    pub far_wanted: Vec<(String, String)>,
+    far_waiting: std::collections::HashSet<String>,
     pub cal: Calendar,
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
@@ -230,6 +234,8 @@ impl Dock {
             icons: HashMap::new(),
             taken: HashMap::new(),
             kept: HashMap::new(),
+            far_wanted: Vec::new(),
+            far_waiting: Default::default(),
             icon_px: 0,
             cal: Calendar::default(),
             hover: None,
@@ -299,7 +305,17 @@ impl Dock {
                         };
                         self.renderer.image_from_pixels(&pixels, 96.0).ok()
                     })
-                    .or_else(|| load_icon(&self.renderer, app, px))
+                    .or_else(|| match far(app) {
+                        // Of a share that is gone Windows says nothing for 20 s: read on a
+                        // thread, with that of its window or of its kind meanwhile.
+                        Some(p) => {
+                            if self.far_waiting.insert(app.key.clone()) {
+                                self.far_wanted.push((app.key.clone(), p.to_string()));
+                            }
+                            icon_for_now(&self.renderer, app, p)
+                        }
+                        None => load_icon(&self.renderer, app, px),
+                    })
                     .or_else(|| old.remove(&app.key).flatten());
                 if app.key.starts_with("hwnd:") {
                     let now = std::time::Instant::now();
@@ -321,6 +337,29 @@ impl Dock {
         }
     }
 
+    /// The icon of an app far away was read (`px` pixels square), or could not be.
+    pub fn far_icon(&mut self, key: &str, b: Option<crow_win32::shell::Bgra>, px: u32) {
+        self.far_waiting.remove(key);
+        let Some(b) = b else { return };
+        if !self.icons.contains_key(key) {
+            return; // gone from the dock meanwhile
+        }
+        let dpi = 96.0 * b.width as f32 / px.max(1) as f32;
+        let pixels = Pixels {
+            width: b.width,
+            height: b.height,
+            data: b.data,
+        };
+        if let Ok(img) = self.renderer.image_from_pixels(&pixels, dpi) {
+            self.icons.insert(key.to_string(), Some(img));
+        }
+    }
+
+    /// The size icons are read at.
+    pub fn icon_px(&self) -> u32 {
+        self.icon_px
+    }
+
     /// Looks again for the icons that weren't found.
     pub fn look_for_icons(&mut self) {
         self.icons.retain(|_, i| i.is_some());
@@ -330,6 +369,10 @@ impl Dock {
     pub fn keep_icons(&mut self) {
         self.kept = HashMap::new();
         let icons = self.apps.items.iter().filter_map(|app| {
+            // Not the one shown until its own was read.
+            if self.far_waiting.contains(&app.key) {
+                return None;
+            }
             let p = self.icons.get(&app.key)?.as_ref()?.pixels()?;
             Some(kept::Item {
                 name: app.key.clone(),
@@ -1167,15 +1210,39 @@ impl Dock {
 /// The dock's icons, kept for the next start.
 const KEPT_ICONS: &str = "dock";
 
-/// What an app's icon was made from, as it is now; `None` for one that is not kept.
+/// What an app's icon was made from, as it is now; `None` for one that is not kept. Far
+/// away, the file is not looked at: the icon kept is taken as it is.
 fn kept_stamp(app: &App) -> Option<String> {
     let path = app
         .path
         .as_deref()
         .filter(|_| !app.key.starts_with("hwnd:"))?;
-    path.to_ascii_lowercase()
-        .ends_with(".exe")
-        .then(|| kept::stamp(path))
+    let exe = path.to_ascii_lowercase().ends_with(".exe");
+    exe.then(|| match far(app) {
+        Some(_) => "far".to_string(),
+        None => kept::stamp(path),
+    })
+}
+
+/// The file of an app that is not on a drive of the PC's own (a network share, a drive letter
+/// of one, a stick): what Windows says of it may take 20 s.
+fn far(app: &App) -> Option<&str> {
+    let p = app
+        .path
+        .as_deref()
+        .filter(|_| !app.key.starts_with("hwnd:"))?;
+    let b = p.as_bytes();
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
+    let file = drive || p.starts_with(r"\\");
+    (file && !crow_win32::files::is_on_fixed_drive(p)).then_some(p)
+}
+
+/// The icon of a far app until its own was read: its window's, or that of its kind.
+fn icon_for_now(r: &Renderer, app: &App, path: &str) -> Option<Image> {
+    let window = app.windows.first().and_then(|h| icon::window_icon(*h, 50));
+    let folder = std::path::Path::new(path).extension().is_none();
+    let icon = window.or_else(|| icon::of_kind(path, folder))?;
+    r.image_from_icon(&icon).ok()
 }
 
 fn load_icon(r: &Renderer, app: &App, px: u32) -> Option<Image> {
@@ -1202,4 +1269,35 @@ fn load_icon(r: &Renderer, app: &App, px: u32) -> Option<Image> {
             .or_else(|| app.path.as_deref().and_then(icon::file_icon))
     }?;
     r.image_from_icon(&icon).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is on a share or a stick is not looked at on the dock's thread: of a share that is
+    /// gone Windows says nothing for 20 s. What is on the PC's own drives is, and what is no
+    /// file (a Store app, a window) is no such thing.
+    #[test]
+    fn far_apps_are_known_by_their_paths() {
+        let app = |key: &str, path: &str| App {
+            key: key.into(),
+            path: Some(path.into()),
+            name: Vec::new(),
+            windows: Vec::new(),
+            pinned: true,
+            alone: None,
+        };
+        let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let notepad = format!(r"{windows}\notepad.exe");
+        assert_eq!(far(&app("n", &notepad)), None);
+        let unc = r"\\192.0.2.1\tools\x.exe";
+        let began = std::time::Instant::now();
+        assert_eq!(far(&app("x", unc)), Some(unc));
+        assert_eq!(kept_stamp(&app("x", unc)).as_deref(), Some("far"));
+        assert!(began.elapsed().as_millis() < 500);
+        let store = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+        assert_eq!(far(&app(store, store)), None);
+        assert_eq!(far(&app("hwnd:1", unc)), None);
+    }
 }
