@@ -94,7 +94,7 @@ pub use mono::MonoFont;
 pub use outline::Shape;
 pub use photo::{AnimationFrame, Orientation, Photo, fit_within};
 pub use raster::{Pen, Raster, TextLook, on_white};
-pub use rich::{RichAlign, RichText, Run};
+pub use rich::{RichAlign, RichText, Room, Run};
 pub use surface::Surface;
 pub use target::rest;
 pub use text::TextBlock;
