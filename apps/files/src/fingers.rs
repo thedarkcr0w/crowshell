@@ -346,6 +346,35 @@ fn what_was_typed_comes_again() {
     h.end();
 }
 
+/// Enter on a share that never answers: the window goes on at once (Windows would say
+/// nothing for 20 s), and where it leads is found out on a thread.
+#[test]
+fn a_share_that_is_gone_is_looked_for_on_a_thread() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("far", &["a/"]);
+    let here = h.dir.clone();
+    // An address that is never anyone's (RFC 5737), another each time: Windows remembers
+    // for a while that a server did not answer.
+    let n = std::process::id() % 200 + 20;
+    let far = format!(r"\\192.0.2.{n}\x\y");
+    let began = Rc::new(RefCell::new(None));
+    let b = began.clone();
+    h.look(move |app, _| {
+        app.model.path_edit = Some(crate::pathbar::PathEdit::new(far));
+        *b.borrow_mut() = Some(std::time::Instant::now());
+    });
+    h.key(VK_RETURN.0);
+    h.look(move |app, _| {
+        let took = began.borrow().unwrap().elapsed();
+        assert!(took.as_millis() < 1500, "the window waited {took:?}");
+        assert!(app.going.is_some());
+        assert_eq!(app.model.cwd, here);
+        // What it finds in 20 s is not waited for.
+        app.going = None;
+    });
+    h.end();
+}
+
 #[test]
 fn a_box_with_the_mouse() {
     let _com = crow_win32::com::init_ole().unwrap();

@@ -141,13 +141,19 @@ impl Plan {
 
     /// Why this can't be a backup's place.
     pub fn wrong(&self) -> Option<&'static str> {
-        let Some(to) = &self.to else {
+        self.wrong_if(self.to.as_ref().is_some_and(|t| t.is_dir()))
+    }
+
+    /// The same, with whether the place for the copies is there as it was looked at (on a
+    /// thread: it may be a share that is gone, of which Windows says nothing for 20 s).
+    pub fn wrong_if(&self, there: bool) -> Option<&'static str> {
+        if self.to.is_none() {
             return Some("Choose where the copies go first");
-        };
+        }
         if self.folders.is_empty() {
             return Some("Choose a folder to back up first");
         }
-        if !to.is_dir() {
+        if !there {
             return Some("The place for the copies isn't there now. Is the drive plugged in?");
         }
         None

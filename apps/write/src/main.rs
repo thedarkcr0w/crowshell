@@ -190,7 +190,10 @@ enum Done {
     Loaded(PathBuf, Result<Loaded, String>),
     Chosen(PathBuf),
     SaveTo(Option<PathBuf>),
-    Saved(PathBuf, u64, Result<(), String>),
+    /// It was saved (when the file was written then), or not.
+    Saved(PathBuf, u64, Result<Option<std::time::SystemTime>, String>),
+    /// Not saved: another program wrote the file since it was read (when).
+    Changed(std::time::SystemTime),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -406,7 +409,7 @@ impl Write {
                 self.closed = true;
                 cx.close();
             }
-            Then::New => self.become_(Doc::default(), None, Format::Rtf, Vec::new()),
+            Then::New => self.become_(Doc::default(), None, Format::Rtf, Vec::new(), None),
             Then::Choose => self.ask_open(cx),
             Then::Open(p) => self.open(cx, p),
         }
@@ -419,9 +422,10 @@ impl Write {
         path: Option<PathBuf>,
         format: Format,
         lost: Vec<&'static str>,
+        stamp: Option<std::time::SystemTime>,
     ) {
         self.doc = doc;
-        self.stamp = path.as_deref().and_then(written);
+        self.stamp = stamp;
         self.path = path;
         self.format = format;
         self.lost = lost;
@@ -475,18 +479,7 @@ impl Write {
 
     fn save(&mut self, cx: &mut Cx<'_>) {
         match self.path.clone() {
-            Some(p) => {
-                // Another program's changes are not written over before that was said.
-                let now = written(&p);
-                if now.is_some() && self.stamp.is_some() && now != self.stamp {
-                    self.stamp = now;
-                    self.then = None;
-                    let text =
-                        "Not saved: another program changed this file. Save again to keep yours.";
-                    return self.say(cx, text, true);
-                }
-                self.save_to(cx, p, false);
-            }
+            Some(p) => self.save_to(cx, p, false),
             None => self.ask_where(cx),
         }
     }
@@ -521,8 +514,17 @@ impl Write {
         let bytes = file::bytes(&self.doc, format);
         self.format = format;
         self.busy = true;
+        // Another program's changes are not written over before that was said: that is looked
+        // at where the file is written (a share that is gone keeps whoever looks waiting).
+        let read = self.stamp.filter(|_| same);
         cx.work(&self.done.0, move || {
-            let r = file::save(&path, &bytes);
+            if let Some(read) = read
+                && let Some(now) = written(&path)
+                && now != read
+            {
+                return Some(Done::Changed(now));
+            }
+            let r = file::save(&path, &bytes).map(|()| written(&path));
             Some(Done::Saved(path, version, r))
         });
     }
@@ -551,7 +553,8 @@ impl Write {
                                 let what = l.lost.join(", ");
                                 self.say(cx, format!("Not shown: {what}"), true);
                             }
-                            self.become_(Doc::of(l.paras), Some(path.clone()), l.format, l.lost);
+                            let (paras, format, lost) = (l.paras, l.format, l.lost);
+                            self.become_(Doc::of(paras), Some(path.clone()), format, lost, l.stamp);
                             self.remember(&path);
                         }
                         Err(e) => {
@@ -563,12 +566,12 @@ impl Write {
                 Done::Chosen(p) => self.open(cx, p),
                 Done::SaveTo(Some(p)) => self.save_to(cx, p, false),
                 Done::SaveTo(None) => self.then = None,
-                Done::Saved(path, version, Ok(())) => {
+                Done::Saved(path, version, Ok(stamp)) => {
                     self.busy = false;
                     self.doc.saved(version);
                     // What was not kept is gone now, or another file has it.
                     self.lost.clear();
-                    self.stamp = written(&path);
+                    self.stamp = stamp;
                     self.path = Some(path.clone());
                     self.remember(&path);
                     self.say(cx, "Saved", false);
@@ -576,6 +579,14 @@ impl Write {
                     if let Some(t) = self.then.take().filter(|_| !self.doc.dirty()) {
                         self.go_on(cx, t);
                     }
+                }
+                Done::Changed(now) => {
+                    self.busy = false;
+                    self.stamp = Some(now);
+                    self.then = None;
+                    let text =
+                        "Not saved: another program changed this file. Save again to keep yours.";
+                    self.say(cx, text, true);
                 }
                 Done::Saved(_, _, Err(e)) => {
                     self.busy = false;
@@ -1637,7 +1648,10 @@ impl App for Write {
             Ev::Ready => self.ready(cx),
             Ev::Picked(c) => self.command(cx, c),
             Ev::Dropped(files) => {
-                if let Some(p) = files.into_iter().find(|p| p.is_file()) {
+                // One far away is not looked at here: a share that is gone keeps whoever looks
+                // waiting. Reading it says.
+                let near = |p: &PathBuf| crow_win32::files::is_on_fixed_drive(&p.to_string_lossy());
+                if let Some(p) = files.into_iter().find(|p| !near(p) || p.is_file()) {
                     self.first_save(cx, Then::Open(p));
                 }
             }

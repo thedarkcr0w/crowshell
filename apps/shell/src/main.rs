@@ -289,6 +289,10 @@ const PINS_CHANGED: u32 = WM_APP + 14;
 const LATER: u32 = WM_APP + 200;
 /// A thread has found out that the wallpaper is another one ([`App::check_wallpaper`]).
 const WALLPAPER_FOUND: u32 = WM_APP + 201;
+/// The icon of an app far away was read on a thread ([`App::refresh_apps`]).
+const FAR_ICON: u32 = WM_APP + 202;
+/// Its app's key, the icon, and the size it was read at.
+type FarIcon = (String, Option<crow_win32::shell::Bgra>, u32);
 /// The event raised when the dock is seen.
 const SHOWN: &str = "Local\\CrowShell.Dock.Shown";
 const TIMER_LATER: usize = 26;
@@ -623,6 +627,11 @@ struct App {
     hotkey: Option<HotKey>,
     taskbar_created: u32,
     ping: u32,
+    /// Icons of apps far away, read on threads.
+    far_icons: (
+        std::sync::mpsc::Sender<FarIcon>,
+        std::sync::mpsc::Receiver<FarIcon>,
+    ),
     /// What Explorer's taskbar did, asked of the dock ([`crow_win32::shell::DOCK_DOES`]).
     dock_does: u32,
     /// Settings asks to forget what was copied.
@@ -803,6 +812,7 @@ impl App {
             hotkey: None,
             taskbar_created: crow_win32::taskbar::taskbar_created_message(),
             ping: msg::register(PING),
+            far_icons: std::sync::mpsc::channel(),
             dock_does: msg::register(crow_win32::shell::DOCK_DOES),
             forget_copies: msg::register(crow_config::FORGET_COPIES_MESSAGE),
             explorer: true,
@@ -896,6 +906,23 @@ impl App {
             .band
             .map(|b| (self.shape.room(b, self.d(win)), self.hdr_on(self.mon)));
         self.dock.refresh_apps(self.d(win), room);
+        // Of a share that is gone Windows says nothing for 20 s: not here.
+        let px = self.dock.icon_px();
+        for (key, path) in std::mem::take(&mut self.dock.far_wanted) {
+            let tx = self.far_icons.0.clone();
+            let spawned = std::thread::Builder::new()
+                .name("dock-icon".into())
+                .spawn(move || {
+                    let _com = crow_win32::com::init_sta();
+                    let b = crow_win32::files::icon(&path, px);
+                    if tx.send((key, b, px)).is_ok() {
+                        win.post(FAR_ICON, 0, 0);
+                    }
+                });
+            if let Err(e) = spawned {
+                eprintln!("an icon isn't read: {e}");
+            }
+        }
         self.count_starts();
         if !self.settings.power.apps.is_empty() {
             self.check_plan();
@@ -4321,6 +4348,13 @@ impl WindowHandler for App {
             }
             WM_TIMER if m.wparam == TIMER_LATER => {
                 self.start_later(win, 0);
+                Some(0)
+            }
+            FAR_ICON => {
+                while let Ok((key, b, px)) = self.far_icons.1.try_recv() {
+                    self.dock.far_icon(&key, b, px);
+                }
+                self.request_frame(win);
                 Some(0)
             }
             WALLPAPER_FOUND => {

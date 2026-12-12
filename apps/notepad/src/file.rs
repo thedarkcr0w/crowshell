@@ -181,6 +181,8 @@ pub enum Failed {
     /// The encoding does not have all the characters of the text.
     Lossy,
     Io(std::io::Error),
+    /// Another program wrote the file since it was read (when it was, then).
+    Changed(SystemTime),
 }
 
 impl From<std::io::Error> for Failed {
@@ -234,12 +236,20 @@ fn write(text: &Text, encoding: Encoding, eol: Eol, out: &mut impl Write) -> Res
 
 /// Writes the file in place, so that what else Windows knows about it (permissions, links)
 /// stays; returns when it was written.
+/// Writes `text` into `path`, unless the file was written since `read` (when it was read).
 pub fn save(
     path: &Path,
     text: &Text,
     encoding: Encoding,
     eol: Eol,
+    read: Option<SystemTime>,
 ) -> Result<Option<SystemTime>, Failed> {
+    if let Some(read) = read
+        && let Some(now) = stamp(path)
+        && now != read
+    {
+        return Err(Failed::Changed(now));
+    }
     crow_win32::saving::over(path, |mut out| write(text, encoding, eol, &mut out))?;
     Ok(stamp(path))
 }
@@ -315,14 +325,36 @@ mod tests {
     fn saves_in_place() {
         let p = std::env::temp_dir().join(format!("crow-notepad-{}.txt", std::process::id()));
         std::fs::write(&p, "a much longer text than the next").unwrap();
-        let r = save(&p, &Text::from("é\r\n"), Encoding::Utf8, Eol::Crlf);
+        let r = save(&p, &Text::from("é\r\n"), Encoding::Utf8, Eol::Crlf, None);
         assert!(r.unwrap().is_some());
         assert_eq!(std::fs::read(&p).unwrap(), "é\r\n".as_bytes());
         // What an encoding does not have leaves the file alone.
-        let r = save(&p, &Text::from("日本 😀"), Encoding::Ansi, Eol::Crlf);
+        let r = save(&p, &Text::from("日本 😀"), Encoding::Ansi, Eol::Crlf, None);
         if r.is_err() {
             assert_eq!(std::fs::read(&p).unwrap(), "é\r\n".as_bytes());
         }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// Another program's changes are found where the file is written, not on the window's
+    /// thread (which a share that is gone would keep waiting).
+    #[test]
+    fn saving_over_what_another_program_wrote() {
+        let p = std::env::temp_dir().join(format!("crow-notepad-o-{}.txt", std::process::id()));
+        std::fs::write(&p, "theirs").unwrap();
+        let read = stamp(&p).unwrap() - std::time::Duration::from_secs(9);
+        let r = save(
+            &p,
+            &Text::from("mine"),
+            Encoding::Utf8,
+            Eol::Crlf,
+            Some(read),
+        );
+        assert!(matches!(r, Err(Failed::Changed(t)) if Some(t) == stamp(&p)));
+        assert_eq!(std::fs::read(&p).unwrap(), b"theirs");
+        let now = stamp(&p);
+        assert!(save(&p, &Text::from("mine"), Encoding::Utf8, Eol::Crlf, now).is_ok());
+        assert_eq!(std::fs::read(&p).unwrap(), b"mine");
         let _ = std::fs::remove_file(&p);
     }
 

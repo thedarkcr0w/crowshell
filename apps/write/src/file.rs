@@ -33,6 +33,8 @@ pub struct Loaded {
     pub paras: Vec<Para>,
     pub format: Format,
     pub lost: Vec<&'static str>,
+    /// When the file was written, as it was read.
+    pub stamp: Option<std::time::SystemTime>,
 }
 
 /// The largest file that is opened.
@@ -55,6 +57,7 @@ pub fn load(path: &Path) -> Result<Loaded, String> {
             paras: r.paras,
             format: Format::Rtf,
             lost: r.lost,
+            stamp: meta.modified().ok(),
         });
     }
     // Word's files, PDFs, programs and pictures.
@@ -74,6 +77,7 @@ pub fn load(path: &Path) -> Result<Loaded, String> {
         paras: lines(&text),
         format,
         lost: Vec::new(),
+        stamp: meta.modified().ok(),
     })
 }
 

@@ -3816,7 +3816,10 @@ impl App for Paint {
             Ev::Ready => self.ready(cx),
             Ev::Picked(c) => self.command(cx, c),
             Ev::Dropped(files) => {
-                if let Some(p) = files.into_iter().find(|p| p.is_file()) {
+                // One far away is not looked at here: a share that is gone keeps whoever looks
+                // waiting. Reading it says.
+                let near = |p: &PathBuf| crow_win32::files::is_on_fixed_drive(&p.to_string_lossy());
+                if let Some(p) = files.into_iter().find(|p| !near(p) || p.is_file()) {
                     self.first_save(cx, Then::Open(p));
                 }
             }

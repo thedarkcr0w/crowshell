@@ -39,7 +39,7 @@ mod stretch;
 mod subtitles;
 mod visual;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::rc::Rc;
@@ -276,12 +276,24 @@ enum News {
     Library(Vec<Song>),
     /// Files to play, and a file of subtitles.
     Open(Vec<PathBuf>),
+    /// The songs of files that were opened: which of those asked for, and whether they are
+    /// added to what plays.
+    Gathered(u64, Vec<Song>, bool),
     Subtitles(PathBuf),
+    /// The subtitles beside a film, and what the first says if they are shown.
+    Beside(
+        PathBuf,
+        Vec<(String, PathBuf)>,
+        Option<std::io::Result<Vec<Cue>>>,
+    ),
     /// What a file says about itself was changed.
     Changed(PathBuf, Result<(), String>),
     /// The picture of what is playing, for the rest of Windows.
     Art(PathBuf, Vec<u8>),
 }
+
+/// Songs read to be played, or (`true`) added to what plays.
+type Gathered = (Vec<Song>, bool);
 
 struct Player {
     win: Option<Win>,
@@ -355,6 +367,9 @@ struct Player {
     failures: usize,
     /// When files were opened last, from elsewhere.
     opened: Option<Instant>,
+    /// Files being read on threads to be played: how many were asked for, how many came, and
+    /// what came before its turn.
+    gathering: (u64, u64, BTreeMap<u64, Gathered>),
     details: Option<Details>,
     /// The song whose details were changed.
     follow: Option<PathBuf>,
@@ -438,6 +453,7 @@ impl Player {
             stop_after: false,
             failures: 0,
             opened: None,
+            gathering: (0, 0, BTreeMap::new()),
             details: None,
             follow: None,
         })
@@ -676,28 +692,59 @@ impl Player {
 
     /// Plays files and folders.
     fn open(&mut self, files: &[PathBuf], cx: &Cx<'_>) {
-        let mut all = Vec::new();
-        for f in files {
-            if f.is_dir() {
-                all.extend(library::files_in(std::slice::from_ref(f)));
-            } else if library::is_list(f) {
-                all.extend(library::read_list(f));
+        self.gather(files, false, cx);
+    }
+
+    /// Reads on a thread what is in folders and lists, and what songs say about themselves,
+    /// to play them or (`add`) add them to what plays: a folder on a share takes a while to go
+    /// through, and one that is gone keeps whoever looks waiting for 20 s.
+    fn gather(&mut self, files: &[PathBuf], add: bool, cx: &Cx<'_>) {
+        let files = files.to_vec();
+        let n = self.gathering.0;
+        self.gathering.0 += 1;
+        cx.work(&self.news.0, move || {
+            let mut all = Vec::new();
+            for f in &files {
+                if f.is_dir() {
+                    all.extend(library::files_in(std::slice::from_ref(f)));
+                } else if library::is_list(f) {
+                    all.extend(library::read_list(f));
+                } else {
+                    all.push(f.clone());
+                }
+            }
+            // Reading many would take a while.
+            let few = all.len() < 30;
+            let songs = all
+                .iter()
+                .map(|p| if few { Song::read(p) } else { Song::plain(p) })
+                .collect();
+            Some(News::Gathered(n, songs, add))
+        });
+    }
+
+    /// Songs that were read: in the order they were asked for, what the library knows of them
+    /// is played.
+    fn gathered(&mut self, n: u64, songs: Vec<Song>, add: bool, cx: &Cx<'_>) {
+        self.gathering.2.insert(n, (songs, add));
+        while let Some((songs, add)) = self.gathering.2.remove(&self.gathering.1) {
+            self.gathering.1 += 1;
+            let known = self.by_file();
+            let songs: Vec<Rc<Song>> = songs
+                .into_iter()
+                .map(|s| match known.get(s.path.as_path()) {
+                    Some(k) => Rc::clone(k),
+                    None => Rc::new(s),
+                })
+                .collect();
+            if add {
+                for song in songs {
+                    self.add(song, false, cx);
+                }
             } else {
-                all.push(f.clone());
+                self.play_all(songs, 0, cx);
             }
         }
-        let few = all.len() < 30;
-        let known = self.by_file();
-        let songs = all
-            .iter()
-            .map(|p| match (known.get(p.as_path()), few) {
-                (Some(s), _) => Rc::clone(s),
-                (None, true) => Rc::new(Song::read(p)),
-                // Reading many would take a while.
-                (None, false) => Rc::new(Song::plain(p)),
-            })
-            .collect();
-        self.play_all(songs, 0, cx);
     }
 
     /// Plays what another start of the Player was asked to. Of several files that were opened
@@ -705,15 +752,10 @@ impl Player {
     fn left(&mut self, files: &[PathBuf], cx: &Cx<'_>) {
         let soon = |t: Instant| t.elapsed() < Duration::from_millis(1500);
         let more = self.opened.replace(Instant::now()).is_some_and(soon);
-        let plain = |f: &PathBuf| f.is_file() && !library::is_list(f);
-        if !more || self.at.is_none() || !files.iter().all(plain) {
-            return self.open(files, cx);
-        }
-        for f in files {
-            let known = self.songs.iter().find(|s| s.path == *f).cloned();
-            let song = known.unwrap_or_else(|| Rc::new(Song::read(f)));
-            self.add(song, false, cx);
-        }
+        // Not looked at here: whether one is a folder is known by its name.
+        let plain = |f: &PathBuf| library::playable(f) && !library::is_list(f);
+        let playing = self.at.is_some() || self.gathering.0 > self.gathering.1;
+        self.gather(files, more && playing && files.iter().all(plain), cx);
     }
 
     /// What is playing can't be played: on to the next, unless none of them can.
@@ -744,7 +786,7 @@ impl Player {
         if let Some(at) = left {
             self.note = Some(format!("Goes on at {}", minutes(at)));
         }
-        self.find_subtitles(&song);
+        self.find_subtitles(&song, cx);
         if song.film() {
             self.engine.tell(Order::Stop);
             if let Err(e) = self.film(&song) {
@@ -1045,14 +1087,41 @@ impl Player {
     }
 
     /// Looks for the subtitles of what begins.
-    fn find_subtitles(&mut self, song: &Song) {
-        self.subs.files = match song.film() {
-            true => subtitles::beside(&song.path),
-            false => Vec::new(),
-        };
+    /// Looks on a thread for the subtitles beside a film: its folder may be on a share that
+    /// takes a while, or is gone and keeps whoever looks waiting for 20 s.
+    fn find_subtitles(&mut self, song: &Song, cx: &Cx<'_>) {
+        self.subs.files = Vec::new();
         self.subs.delay = 0.0;
-        let first = (self.store.subtitles && !self.subs.files.is_empty()).then_some(0);
-        self.choose_subtitles(first);
+        self.choose_subtitles(None);
+        if !song.film() {
+            return;
+        }
+        let (film, shown) = (song.path.clone(), self.store.subtitles);
+        cx.work(&self.news.0, move || {
+            let files = subtitles::beside(&film);
+            let first = files.first().filter(|_| shown);
+            let cues = first.map(|(_, f)| subtitles::read(f));
+            Some(News::Beside(film, files, cues))
+        });
+    }
+
+    fn found_subtitles(
+        &mut self,
+        film: PathBuf,
+        files: Vec<(String, PathBuf)>,
+        cues: Option<std::io::Result<Vec<Cue>>>,
+        cx: &Cx<'_>,
+    ) {
+        if self.running.as_ref().is_none_or(|s| s.path != film) || !self.subs.files.is_empty() {
+            return;
+        }
+        self.subs.files = files;
+        if let Some(r) = cues {
+            self.subs.chosen = Some(0);
+            self.subs.cues = Vec::new();
+            self.take_cues(r);
+        }
+        self.tick_subtitles(cx);
     }
 
     fn choose_subtitles(&mut self, which: Option<usize>) {
@@ -1061,7 +1130,12 @@ impl Player {
         let Some((_, file)) = self.subs.chosen.map(|i| &self.subs.files[i]) else {
             return;
         };
-        match subtitles::read(file) {
+        let r = subtitles::read(file);
+        self.take_cues(r);
+    }
+
+    fn take_cues(&mut self, r: std::io::Result<Vec<Cue>>) {
+        match r {
             Ok(c) if !c.is_empty() => self.subs.cues = c,
             Ok(_) => self.note = Some("There are no subtitles in that file".into()),
             Err(e) => self.note = Some(format!("Can't read the subtitles: {e}")),
@@ -3014,6 +3088,8 @@ impl Player {
             match n {
                 News::Library(songs) => self.learn_again(songs),
                 News::Open(files) => self.open(&files, cx),
+                News::Gathered(n, songs, add) => self.gathered(n, songs, add, cx),
+                News::Beside(film, files, cues) => self.found_subtitles(film, files, cues, cx),
                 News::Subtitles(f) => {
                     let label = f.file_name().unwrap_or_default();
                     let label = label.to_string_lossy().into_owned();

@@ -67,6 +67,25 @@ fn is_address(t: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
 }
 
+/// Whether finding out where what was typed leads from `here` means asking a drive that is
+/// not the PC's own (a network share, a stick): then it is done on a thread.
+pub fn is_far(text: &str, here: &Path) -> bool {
+    let line = startup::expand_env(text.trim());
+    let t = line.trim_matches('"').trim().replace('/', "\\");
+    let p = Path::new(&t);
+    if t.is_empty() || is_address(&t) || named(&t).is_some() {
+        return false;
+    }
+    if t.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("shell:")) {
+        return false;
+    }
+    match p.is_absolute() || t.starts_with('\\') {
+        true => crate::places::is_far(p),
+        // From here, or a program.
+        false => !is_virtual(here) && crate::places::is_far(here),
+    }
+}
+
 /// Where what was typed leads from folder `here`.
 pub fn resolve(text: &str, here: &Path) -> Option<To> {
     let line = startup::expand_env(text.trim());

@@ -100,6 +100,8 @@ enum Event {
     Deleted(PathBuf, Result<bool, String>),
     /// What was chosen to be opened.
     Open(Vec<PathBuf>),
+    /// What was read of what was opened the so many'th time.
+    Listed(u64, model::Listing),
     /// A picture to be copied, if it can be read.
     Copy(PathBuf, Option<Photo>),
     /// How the open picture's file is now, and what there is in its folder.
@@ -143,6 +145,10 @@ struct App {
     /// How the open picture's file was.
     stamp: Option<(PathBuf, Stamp)>,
     editor: Option<Editor>,
+    /// How many times something was opened; and what is still to be read on a thread, at the
+    /// start.
+    asked: u64,
+    unread: Option<Vec<PathBuf>>,
 }
 
 impl App {
@@ -242,12 +248,37 @@ impl App {
         if self.editor.is_some() {
             return self.note(win, "This picture is being edited", true);
         }
-        match files {
-            [] => return,
-            [one] => self.model.open(one),
-            many => self.model.open_these(many),
+        if files.is_empty() {
+            return;
+        }
+        self.asked += 1;
+        if files.iter().all(|p| model::near(p)) {
+            self.model.show_listing(model::listing(files));
+        } else {
+            // What is not on a drive of the PC's own is read on a thread: a folder on a share
+            // takes a while, and one that is gone 20 s. Its pictures are shown meanwhile.
+            self.model.show_listing(model::at_once(files));
+            self.read_listing(win, files.to_vec());
         }
         self.model.start_over();
+        self.opened(win);
+    }
+
+    fn read_listing(&self, win: Win, files: Vec<PathBuf>) {
+        let n = self.asked;
+        self.work(win, move || Some(Event::Listed(n, model::listing(&files))));
+    }
+
+    /// What was opened was read: the picture that is open stays.
+    fn listed(&mut self, win: Win, n: u64, l: model::Listing) {
+        if n != self.asked || self.editor.is_some() {
+            return;
+        }
+        let same = self.model.current().is_some() && self.model.current() == l.pics.get(l.index);
+        self.model.show_listing(l);
+        if !same {
+            self.model.start_over();
+        }
         self.opened(win);
     }
 
@@ -340,6 +371,7 @@ impl App {
                 }
                 Event::Note(t, bad) => self.note(win, t, bad),
                 Event::Open(files) => self.open(win, &files),
+                Event::Listed(n, l) => self.listed(win, n, l),
                 Event::Copy(p, picture) => self.copied(win, &p, picture),
                 Event::Looked(p, now, there) => self.looked(win, p, now, there),
                 Event::Editing(p, Ok(small)) => self.start_editing(win, &p, *small),
@@ -1012,6 +1044,9 @@ impl WindowHandler for App {
                 win.accept_files();
                 self.model.dpr = win.dpi() as f32 / 96.0;
                 self.loader = Some(Loader::start(win, READY));
+                if let Some(files) = self.unread.take() {
+                    self.read_listing(win, files);
+                }
                 self.opened(win);
             }
             READY => self.ready(win),
@@ -1256,11 +1291,17 @@ fn run(args: &[String], quick: bool) -> crow_win32::Result<()> {
         .map(|(m, _)| (m.monitor.width() as u32, m.monitor.height() as u32))
         .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
         .unwrap_or(model.screen);
-    match args {
-        [] | [_] => model.open(&start(args.first())),
-        many => {
-            let many: Vec<PathBuf> = many.iter().map(|a| start(Some(a))).collect();
-            model.open_these(&many);
+    let asked: Vec<PathBuf> = match args {
+        [] => vec![start(None)],
+        many => many.iter().map(|a| start(Some(a))).collect(),
+    };
+    // What is not on a drive of the PC's own is read when the window is there.
+    let mut unread = None;
+    match asked.iter().all(|p| model::near(p)) {
+        true => model.show_listing(model::listing(&asked)),
+        false => {
+            model.show_listing(model::at_once(&asked));
+            unread = Some(asked);
         }
     }
     let app = App {
@@ -1280,6 +1321,8 @@ fn run(args: &[String], quick: bool) -> crow_win32::Result<()> {
         detailed: None,
         stamp: None,
         editor: None,
+        asked: 0,
+        unread,
     };
     let window = Window::create(&class, &opts, Box::new(app))?;
     match test_area {

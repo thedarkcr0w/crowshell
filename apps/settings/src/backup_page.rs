@@ -50,6 +50,26 @@ enum Msg {
     Stored(Store),
     History(filehistory::State),
     Done(Note),
+    Seen(Seen),
+}
+
+/// What is known of the places of a plan, looked at on a thread: the place for the copies is
+/// often a network share or a drive that sleeps, which keep whoever asks waiting (of a share
+/// that is gone Windows says nothing for 20 s).
+#[derive(Default)]
+struct Seen {
+    /// Of which place and folders.
+    to: Option<PathBuf>,
+    folders: Vec<PathBuf>,
+    /// The place is there; the backup's own folder in it.
+    there: bool,
+    root: bool,
+    /// (free, total) of its drive.
+    free: Option<(u64, u64)>,
+    /// The folders to back up that are not there.
+    missing: Vec<PathBuf>,
+    /// When the last backup was, and what it did.
+    last: Option<(String, String)>,
 }
 
 /// What is looked at in a backup.
@@ -68,7 +88,9 @@ pub struct BackupPage {
     stop: Arc<AtomicBool>,
     measured: Option<Measure>,
     measuring: bool,
-    last: Option<(String, String)>,
+    /// What is known of the places; another worker looks at them.
+    seen: Seen,
+    looker: Worker<Msg>,
     /// What the backup has, once it is looked at.
     store: Option<Arc<Store>>,
     view: Option<View>,
@@ -85,7 +107,8 @@ impl BackupPage {
             stop: Arc::default(),
             measured: None,
             measuring: false,
-            last: None,
+            seen: Seen::default(),
+            looker: Worker::new(win),
             store: None,
             view: None,
             history: None,
@@ -104,12 +127,38 @@ impl BackupPage {
         p
     }
 
+    /// Looks at the places on a thread.
     fn look(&mut self) {
-        self.last = self.plan.root().and_then(|r| backup::last(&r));
+        let plan = self.plan.clone();
+        self.looker.run(move |r| {
+            let root = plan.root();
+            r.send(Msg::Seen(Seen {
+                there: plan.to.as_ref().is_some_and(|t| t.is_dir()),
+                root: root.as_ref().is_some_and(|r| r.is_dir()),
+                free: (plan.to.as_ref())
+                    .and_then(|p| crow_win32::files::free_space(&p.to_string_lossy())),
+                missing: plan
+                    .folders
+                    .iter()
+                    .filter(|f| !f.is_dir())
+                    .cloned()
+                    .collect(),
+                last: root.and_then(|r| backup::last(&r)),
+                to: plan.to,
+                folders: plan.folders,
+            }))
+        });
+    }
+
+    /// Why it can't be backed up, as far as is known.
+    fn wrong(&self) -> Option<&'static str> {
+        let known = self.seen.to == self.plan.to;
+        self.plan.wrong_if(!known || self.seen.there)
     }
 
     fn save(&mut self) -> Note {
         self.measured = None;
+        self.look();
         let e = self.plan.save().err()?;
         Some((format!("Can't keep that: {e}"), true))
     }
@@ -162,7 +211,7 @@ impl BackupPage {
     }
 
     fn run(&mut self) -> Note {
-        if let Some(why) = self.plan.wrong() {
+        if let Some(why) = self.wrong() {
             return Some((why.into(), true));
         }
         let (plan, root) = (self.plan.clone(), self.plan.root()?);
@@ -186,7 +235,7 @@ impl BackupPage {
 
     /// Reads what the backup has.
     fn browse(&mut self) -> Note {
-        if let Some(why) = self.plan.wrong() {
+        if let Some(why) = self.wrong() {
             return Some((why.into(), true));
         }
         let root = self.plan.root()?;
@@ -244,16 +293,16 @@ impl BackupPage {
                     .with(vec![button("Stop", STOP)]),
             ),
             None => {
-                let (sub, tone) = match (&self.last, self.plan.wrong()) {
+                let (sub, tone) = match (&self.seen.last, self.wrong()) {
                     (_, Some(why)) => (why.to_string(), Tone::Warning),
                     (None, None) => ("Not backed up yet".to_string(), Tone::Plain),
                     (Some((d, w)), None) => (format!("{}: {w}", when_text(d)), Tone::Good),
                 };
                 let mut buttons = Vec::new();
-                if self.plan.wrong().is_none() {
+                if self.wrong().is_none() {
                     buttons.push(primary("Back up now", RUN));
                 }
-                let title = match self.last {
+                let title = match self.seen.last {
                     Some(_) => "The last backup",
                     None => "Backup",
                 };
@@ -262,7 +311,7 @@ impl BackupPage {
         }
         let place = match &self.plan.to {
             Some(p) => {
-                let free = crow_win32::files::free_space(&p.to_string_lossy());
+                let free = self.seen.free.filter(|_| self.seen.to.as_ref() == Some(p));
                 match free {
                     Some((f, _)) => format!("{} \u{B7} {} free", p.display(), size_text(f)),
                     None => p.display().to_string(),
@@ -273,7 +322,7 @@ impl BackupPage {
             }
         };
         let mut buttons = vec![button("Choose", PLACE)];
-        if self.plan.root().is_some_and(|r| r.is_dir()) {
+        if self.seen.root && self.seen.to == self.plan.to {
             buttons.insert(0, button("Open", OPEN));
         }
         rows.push(Row::new('\u{E8DA}', "Where the copies go", place).with(buttons));
@@ -293,9 +342,9 @@ impl BackupPage {
                     || f.display().to_string(),
                     |n| n.to_string_lossy().into_owned(),
                 );
-                let sub = match f.is_dir() {
-                    true => f.display().to_string(),
-                    false => format!("{} \u{B7} isn't there now", f.display()),
+                let sub = match self.seen.missing.contains(f) {
+                    false => f.display().to_string(),
+                    true => format!("{} \u{B7} isn't there now", f.display()),
                 };
                 Row::new('\u{E8B7}', name, sub).with(vec![button("Remove", REMOVE + i)])
             })
@@ -491,6 +540,7 @@ impl Source for BackupPage {
             .take()
             .into_iter()
             .chain(self.side.take())
+            .chain(self.looker.take())
             .collect();
         for m in all {
             match m {
@@ -508,6 +558,14 @@ impl Source for BackupPage {
                     self.view = None;
                 }
                 Msg::History(h) => self.history = Some(h),
+                Msg::Seen(seen) => {
+                    // Of another plan: looked at again (one look runs at a time).
+                    let other = seen.to != self.plan.to || seen.folders != self.plan.folders;
+                    self.seen = seen;
+                    if other {
+                        self.look();
+                    }
+                }
                 Msg::Done(n) => {
                     self.doing = None;
                     self.measured = None;
@@ -520,7 +578,7 @@ impl Source for BackupPage {
     }
 
     fn busy(&self) -> bool {
-        self.worker.busy() || self.side.busy()
+        self.worker.busy() || self.side.busy() || self.looker.busy()
     }
 
     fn groups(&mut self) -> Vec<Group> {
@@ -601,7 +659,7 @@ impl Source for BackupPage {
             id if id >= WHEN => {
                 let when = *[When::Click, When::Daily, When::Weekly].get(id - WHEN)?;
                 if when != When::Click
-                    && let Some(why) = self.plan.wrong()
+                    && let Some(why) = self.wrong()
                 {
                     return Some((why.into(), true));
                 }

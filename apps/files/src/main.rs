@@ -208,6 +208,8 @@ const FRESH: u32 = WM_APP + 23;
 const LINK: u32 = WM_APP + 24;
 /// The Recycle Bin or Recent was read.
 const PLACE_READY: u32 = WM_APP + 25;
+/// Where what was typed into the path bar leads was found out on a thread.
+const GOTO_READY: u32 = WM_APP + 26;
 static EJECTED_NOTE: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
 
 /// Says what went wrong on a worker, in the window [`EJECTED`] is posted to next.
@@ -1156,6 +1158,9 @@ impl Model {
             Ok(self.read_this_pc())
         } else if let Some((file, inner)) = archive::split(&dir) {
             self.read_archive(file, &inner)
+        } else if self.reads_far(&dir) {
+            (self.archive, self.reading) = (None, None);
+            self.open_place(&dir)
         } else {
             (self.archive, self.reading) = (None, None);
             listing::read(&dir, self.show_hidden)
@@ -1166,7 +1171,7 @@ impl Model {
                     self.back.push(core::mem::take(&mut self.cwd));
                     self.forward.clear();
                 }
-                if !places::is_one(&dir) {
+                if !places::is_one(&dir) && !self.reads_far(&dir) {
                     self.place = Default::default();
                 }
                 self.cwd = dir;
@@ -1487,7 +1492,7 @@ impl Model {
         if self.on_phone() || pc::is_server(&self.cwd) {
             return; // it takes too long to do it unasked
         }
-        let read = if places::is_one(&self.cwd) {
+        let read = if places::is_one(&self.cwd) || self.reads_far(&self.cwd) {
             match self.read_place_again() {
                 Some(read) => read,
                 None => return, // it is being read
@@ -1532,7 +1537,8 @@ impl Model {
             let present: HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
             self.marked.retain(|p| present.contains(p));
         }
-        self.cut.retain(|p| p.exists());
+        // Far away they are not looked at: pasting says it.
+        self.cut.retain(|p| places::is_far(p) || p.exists());
         let gone = |r: &rename::Rename| self.entries.iter().all(|e| e.path != r.path);
         if self.rename.as_ref().is_some_and(gone) {
             self.rename = None;
@@ -3603,6 +3609,8 @@ struct App {
     watching: PathBuf,
     /// The folder that is being read again on a thread, with its hidden items or without.
     fresh: Option<(PathBuf, bool, std::sync::mpsc::Receiver<fresh::Fresh>)>,
+    /// Where what was typed leads, being found out on a thread: what was typed, and where.
+    going: Option<std::sync::mpsc::Receiver<(String, Option<goto::To>)>>,
     menu: Option<(Window, WindowClass, menu::Mailbox)>,
     /// What the open context menu is about: an entry, or `None` for the folder itself.
     menu_target: Option<PathBuf>,
@@ -3747,6 +3755,7 @@ impl App {
             watch: None,
             watching: PathBuf::new(),
             fresh: None,
+            going: None,
             menu: None,
             menu_target: None,
             thumbs: None,
@@ -4605,6 +4614,11 @@ impl App {
         }
         self.watch = None;
         self.watching = self.model.cwd.clone();
+        if self.model.reads_far(&self.model.cwd) {
+            // Started where it is read (`places`): a share that is gone keeps whoever asks
+            // waiting.
+            return;
+        }
         match files::Watch::start(&self.model.cwd, win, FOLDER_CHANGED) {
             Ok(w) => self.watch = Some(w),
             Err(e) => eprintln!("not watching {}: {e}", self.model.cwd.display()),
@@ -6392,8 +6406,19 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
+            GOTO_READY => {
+                if let Some((text, to)) = self.going.as_ref().and_then(|r| r.try_recv().ok()) {
+                    self.going = None;
+                    self.went(win, &text, to);
+                }
+                Some(0)
+            }
             PLACE_READY => {
                 self.model.hear_place();
+                self.keep_place_watch();
+                if self.model.gone {
+                    self.navigate(win, |_| {});
+                }
                 win.invalidate();
                 Some(0)
             }
@@ -7660,8 +7685,9 @@ fn start_folder(arg: Option<&String>) -> PathBuf {
         (false, Ok(here)) => PathBuf::from(pathbar::whole(&p.to_string_lossy(), &here)),
         _ => p,
     };
+    // One far away is not looked at: it is read on a thread, and says so if it is no folder.
     arg.map(|a| whole(PathBuf::from(a)))
-        .filter(|p| p.is_dir() || is_virtual(p))
+        .filter(|p| places::is_far(p) || p.is_dir() || is_virtual(p))
         .or_else(|| files::known_folder(Known::Profile).map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("C:\\"))
 }

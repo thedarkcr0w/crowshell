@@ -408,8 +408,17 @@ impl Doc {
         if self.state != State::Ready {
             return;
         }
-        if let Some(p) = &self.path
-            && let Some(now) = file::stamp(p)
+        if let Some(p) = &self.path {
+            let now = file::stamp(p);
+            self.outside(now);
+        }
+    }
+
+    /// The same, with when the file was written as it was looked at (on a thread, for a file
+    /// that may keep whoever looks waiting).
+    pub fn outside(&mut self, now: Option<SystemTime>) {
+        if self.state == State::Ready
+            && let Some(now) = now
             && self.stamp.is_some_and(|s| s != now)
         {
             self.changed_outside = true;
