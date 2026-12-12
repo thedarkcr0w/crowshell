@@ -7054,6 +7054,10 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_XBUTTONUP => {
+                // The name being typed is taken first, as a click would.
+                if !self.model.desktop && !self.end_rename(win, true) {
+                    return Some(1);
+                }
                 // XBUTTON1 = back, XBUTTON2 = forward (high word of wparam).
                 match (m.wparam >> 16) & 0xFFFF {
                     1 => self.navigate(win, Model::go_back),
@@ -7067,6 +7071,11 @@ impl WindowHandler for App {
                 // The desktop has no history or path bar.
                 if self.model.desktop && [VK_LEFT.0, VK_RIGHT.0, VK_UP.0, b'D' as u16].contains(&k)
                 {
+                    return Some(0);
+                }
+                // Elsewhere, or about the selection: the name being typed is taken first.
+                let leaves = [VK_LEFT.0, VK_RIGHT.0, VK_UP.0, b'D' as u16, VK_RETURN.0];
+                if leaves.contains(&k) && !self.model.desktop && !self.end_rename(win, true) {
                     return Some(0);
                 }
                 if k == VK_RETURN.0 {

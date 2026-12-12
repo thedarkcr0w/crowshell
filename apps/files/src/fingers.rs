@@ -9,28 +9,55 @@ use std::rc::Rc;
 use crow_win32::msg::{self, *};
 use crow_win32::{Msg, Win, Window, WindowClass, WindowHandler, WindowOptions, dpi};
 
+use crow_win32::files;
+
 use crate::{App, Model, ViewMode};
 
-/// Posted: the next of the checks.
-const LOOK: u32 = WM_APP + 900;
+/// Posted: the next step.
+const NEXT: u32 = WM_APP + 900;
 
 type Check = Box<dyn FnOnce(&mut App, Win)>;
+
+/// What the hands do next. Each one is done after everything before it was handled, so that
+/// a check may post messages of its own: they come before the step after it.
+enum Step {
+    Post(u32, usize, isize),
+    /// A key is held from now on, or let go.
+    Hold(u16, bool),
+    Look(Check),
+}
+
+type Steps = Rc<RefCell<VecDeque<Step>>>;
 
 /// The window, which lets the test look into it between two messages.
 struct Probe {
     app: App,
-    checks: Rc<RefCell<VecDeque<Check>>>,
+    steps: Steps,
 }
 
 impl WindowHandler for Probe {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
-        if m.id != LOOK {
+        if m.id != NEXT {
             return self.app.on_message(win, m);
         }
-        let check = self.checks.borrow_mut().pop_front();
-        if let Some(check) = check {
-            check(&mut self.app, win);
+        // What Windows makes of a key comes after it.
+        if m.wparam > 0 {
+            win.post(NEXT, m.wparam - 1, 0);
+            return Some(0);
         }
+        let step = self.steps.borrow_mut().pop_front();
+        match step {
+            Some(Step::Post(id @ (WM_KEYDOWN | WM_SYSKEYDOWN), w, l)) => {
+                win.post(id, w, l);
+                win.post(NEXT, 1, 0);
+                return Some(0);
+            }
+            Some(Step::Post(id, w, l)) => win.post(id, w, l),
+            Some(Step::Hold(vk, down)) => msg::pretend_key(vk, down),
+            Some(Step::Look(check)) => check(&mut self.app, win),
+            None => return Some(0),
+        }
+        win.post(NEXT, 0, 0);
         Some(0)
     }
 }
@@ -38,7 +65,7 @@ impl WindowHandler for Probe {
 struct Hands {
     window: Window,
     _class: WindowClass,
-    checks: Rc<RefCell<VecDeque<Check>>>,
+    steps: Steps,
     dir: PathBuf,
 }
 
@@ -66,16 +93,16 @@ impl Hands {
             height_dips: 700.0,
             no_redirection_bitmap: false,
         };
-        let checks: Rc<RefCell<VecDeque<Check>>> = Default::default();
+        let steps: Steps = Default::default();
         let probe = Probe {
             app: App::new(model, None),
-            checks: checks.clone(),
+            steps: steps.clone(),
         };
         let window = Window::create(&class, &opts, Box::new(probe)).unwrap();
         Self {
             window,
             _class: class,
-            checks,
+            steps,
             dir,
         }
     }
@@ -84,10 +111,14 @@ impl Hands {
         self.window.win()
     }
 
+    fn step(&self, s: Step) {
+        self.steps.borrow_mut().push_back(s);
+    }
+
     fn post(&self, id: u32, wparam: usize, (x, y): (f32, f32)) {
         let d = self.win().dpi();
         let (x, y) = (dpi::to_px(x, d) as isize, dpi::to_px(y, d) as isize);
-        self.win().post(id, wparam, y << 16 | x & 0xFFFF);
+        self.step(Step::Post(id, wparam, y << 16 | x & 0xFFFF));
     }
 
     fn click(&self, at: (f32, f32)) {
@@ -102,25 +133,47 @@ impl Hands {
     }
 
     fn key(&self, vk: u16) {
-        self.win().post(WM_KEYDOWN, vk as usize, 0);
+        self.step(Step::Post(WM_KEYDOWN, vk as usize, 0));
+    }
+
+    /// A key with another held: Ctrl, Shift.
+    fn with(&self, held: u16, vk: u16) {
+        self.step(Step::Hold(held, true));
+        self.key(vk);
+        self.step(Step::Hold(held, false));
+    }
+
+    /// A key with Alt, which Windows sends as a system key.
+    fn alt(&self, vk: u16) {
+        self.step(Step::Hold(VK_MENU.0, true));
+        self.step(Step::Post(WM_SYSKEYDOWN, vk as usize, 1 << 29));
+        self.step(Step::Hold(VK_MENU.0, false));
+    }
+
+    /// The mouse's side buttons: 1 back, 2 forward.
+    fn side_button(&self, which: usize) {
+        self.step(Step::Post(WM_XBUTTONUP, which << 16, 0));
     }
 
     fn text(&self, s: &str) {
+        let mut units = [0u16; 2];
         for c in s.chars() {
-            self.win().post(WM_CHAR, c as usize, 0);
+            for u in c.encode_utf16(&mut units) {
+                self.step(Step::Post(WM_CHAR, *u as usize, 0));
+            }
         }
     }
 
     fn look(&self, f: impl FnOnce(&mut App, Win) + 'static) {
-        self.checks.borrow_mut().push_back(Box::new(f));
-        self.win().post(LOOK, 0, 0);
+        self.step(Step::Look(Box::new(f)));
     }
 
-    /// Everything that was posted happens; the window closes.
+    /// Everything that was asked for happens; the window closes.
     fn end(self) {
-        self.win().post(WM_CLOSE, 0, 0);
+        self.step(Step::Post(WM_CLOSE, 0, 0));
+        self.win().post(NEXT, 0, 0);
         msg::run_message_loop();
-        assert!(self.checks.borrow().is_empty(), "all was looked at");
+        assert!(self.steps.borrow().is_empty(), "all was done");
         drop(self.window);
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -159,12 +212,12 @@ fn into_a_folder_and_back() {
         assert_eq!(chosen(app), ["b"]);
     });
     // Forward and back again with the mouse.
-    h.win().post(WM_XBUTTONUP, 1 << 16, 0);
+    h.side_button(1);
     h.look(|app, _| assert!(app.model.cwd.ends_with("b")));
     h.click(row(0));
-    h.win().post(WM_XBUTTONUP, 1 << 16, 0);
+    h.side_button(1);
     h.look(|app, _| assert_eq!(chosen(app), ["b"]));
-    h.win().post(WM_XBUTTONUP, 2 << 16, 0);
+    h.side_button(2);
     h.look(|app, _| assert_eq!(chosen(app), ["x.txt"]));
     h.end();
 }
@@ -263,8 +316,8 @@ fn what_is_typed_in_the_fields() {
     });
     // Nothing happens to files from there, and it doesn't go up.
     h.key(VK_DELETE.0);
+    // (What Backspace does comes as the character Windows makes of the key.)
     h.key(VK_BACK.0);
-    h.text("\u{8}");
     h.look(|app, _| assert_eq!(app.model.query, "*.tx"));
     h.text("t");
     // Into the list, and what is found stays selected when all is seen again.
@@ -319,24 +372,13 @@ fn the_list_is_dragged_by_its_bar() {
         post(WM_LBUTTONDOWN, 1, thumb.y + 4.0);
         post(WM_MOUSEMOVE, 1, thumb.y + 2000.0);
         post(WM_LBUTTONUP, 0, thumb.y + 2000.0);
-        win.post(LOOK, 0, 0);
     });
-    h.checks.borrow_mut().push_back(Box::new(|app, win| {
+    h.look(|app, win| {
         let most = app.model.max_scroll(App::size(win));
         assert!(most > 500.0 && app.model.scroll == most);
         assert!(app.model.bar_held.is_none() && chosen(app).is_empty());
-        win.post(WM_CLOSE, 0, 0);
-    }));
-    msg::run_message_loop();
-    let Hands {
-        window,
-        dir,
-        checks,
-        ..
-    } = h;
-    assert!(checks.borrow().is_empty());
-    drop(window);
-    let _ = std::fs::remove_dir_all(dir);
+    });
+    h.end();
 }
 
 #[test]
@@ -560,5 +602,307 @@ fn recent_is_read_on_a_thread() {
             app.model.hear_place();
         }
     });
+    h.end();
+}
+
+/// Names in the order shown.
+fn shown(app: &App) -> Vec<String> {
+    let m = &app.model;
+    let names = m
+        .view
+        .iter()
+        .map(|&i| crate::fileops::file_name(&m.entries[i].path));
+    names.collect()
+}
+
+/// File operations, as the window has them once it has settled; what was begun is waited for.
+fn ops_done(app: &mut App, win: Win) {
+    crate::transfer::finish();
+    app.on_ops_done(win);
+}
+
+fn with_ops(app: &mut App, win: Win) {
+    app.ops = Some(crate::fileops::Ops::start(win, crate::FILEOP_DONE));
+}
+
+#[test]
+fn a_filter_then_down_and_enter() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("filter", &["apple/", "banana/", "berry/", "cherry.txt"]);
+    h.text("err");
+    h.look(|app, _| assert_eq!(shown(app), ["berry", "cherry.txt"]));
+    h.key(VK_DOWN.0);
+    h.key(VK_RETURN.0);
+    h.look(|app, _| {
+        assert!(app.model.cwd.ends_with("berry"));
+        assert!(app.model.query.is_empty());
+    });
+    h.key(VK_BACK.0);
+    h.look(|app, _| {
+        assert_eq!(chosen(app), ["berry"]);
+        assert_eq!(shown(app).len(), 4);
+    });
+    // A filter, and up from there: it was about the folder that was left.
+    h.text("ch");
+    h.alt(VK_UP.0);
+    h.look(|app, _| assert!(app.model.query.is_empty()));
+    h.alt(VK_LEFT.0);
+    h.look(|app, _| {
+        assert!(app.model.query.is_empty());
+        assert_eq!(shown(app).len(), 4);
+    });
+    h.end();
+}
+
+#[test]
+fn a_rename_is_left_or_taken() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("rename", &["sub/", "a.txt", "b.txt"]);
+    let dir = h.dir.clone();
+    let there = move |h: &Hands, names: &'static [&'static str]| {
+        let dir = dir.clone();
+        h.look(move |_, _| {
+            for n in names {
+                assert!(dir.join(n).exists(), "{n}");
+            }
+        });
+    };
+    // Escape: as it was.
+    h.click(row(1));
+    h.key(0x71);
+    h.text("zzz");
+    h.key(VK_ESCAPE.0);
+    h.look(|app, _| {
+        assert!(app.model.rename.is_none());
+        assert_eq!(chosen(app), ["a.txt"]);
+    });
+    there(&h, &["a.txt"]);
+    // A click beside the names takes it.
+    h.key(0x71);
+    h.text("q");
+    h.click((row(0).0 + 200.0, row(6).1));
+    h.look(|app, _| assert!(app.model.rename.is_none()));
+    there(&h, &["q.txt", "b.txt"]);
+    // Into the folder and back, for a way forward.
+    h.double_click(row(0));
+    h.alt(VK_LEFT.0);
+    h.look(|app, _| assert_eq!(chosen(app), ["sub"]));
+    // The mouse's forward button while a name is typed: it is taken, as a click would.
+    h.click(row(1));
+    h.key(0x71);
+    h.text("r");
+    h.side_button(2);
+    h.look(|app, _| assert!(app.model.cwd.ends_with("sub")));
+    there(&h, &["r.txt"]);
+    // And Alt+Left.
+    h.alt(VK_LEFT.0);
+    h.click(row(1));
+    h.key(0x71);
+    h.text("s");
+    h.alt(VK_RIGHT.0);
+    h.look(|app, _| assert!(app.model.cwd.ends_with("sub")));
+    there(&h, &["s.txt"]);
+    h.end();
+}
+
+#[test]
+fn tabs_while_a_name_is_typed() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("tabs", &["sub/", "a.txt", "b.txt"]);
+    h.with(VK_CONTROL.0, b'T' as u16);
+    h.look(|app, _| assert_eq!((app.model.tabs.len(), app.model.active), (2, 1)));
+    h.click(row(1));
+    h.key(0x71);
+    h.text("x");
+    // Ctrl+Tab doesn't go to the other tab with it, nor does Ctrl+W close this one.
+    h.with(VK_CONTROL.0, VK_TAB.0);
+    h.with(VK_CONTROL.0, b'W' as u16);
+    h.look(|app, _| {
+        assert_eq!((app.model.tabs.len(), app.model.active), (2, 1));
+        assert_eq!(app.model.rename.as_ref().unwrap().edit.text, "x.txt");
+    });
+    h.key(VK_RETURN.0);
+    let dir = h.dir.clone();
+    h.look(move |app, _| {
+        assert!(dir.join("x.txt").is_file() && app.model.rename.is_none());
+        assert_eq!(chosen(app), ["x.txt"]);
+    });
+    // Now it does; and what was selected in each tab stays.
+    h.with(VK_CONTROL.0, VK_TAB.0);
+    h.look(|app, _| {
+        assert_eq!(app.model.active, 0);
+        assert!(chosen(app).is_empty());
+        assert!(shown(app).contains(&"x.txt".to_string()));
+    });
+    h.with(VK_CONTROL.0, VK_TAB.0);
+    h.look(|app, _| assert_eq!(chosen(app), ["x.txt"]));
+    // A click on the other tab while a name is typed takes the name.
+    h.key(0x71);
+    h.text("y");
+    h.look(|app, win| {
+        let (tabs, _) = app.model.tab_rects(App::size(win));
+        let r = tabs[0];
+        let d = win.dpi();
+        let (x, y) = (dpi::to_px(r.x + 20.0, d), dpi::to_px(r.y + r.h / 2.0, d));
+        let at = (y as isize) << 16 | x as isize;
+        win.post(WM_LBUTTONDOWN, 1, at);
+        win.post(WM_LBUTTONUP, 0, at);
+    });
+    let dir = h.dir.clone();
+    h.look(move |app, _| {
+        assert_eq!(app.model.active, 0);
+        assert!(app.model.rename.is_none());
+        assert!(dir.join("y.txt").is_file());
+    });
+    h.end();
+}
+
+#[test]
+fn copies_here_get_names_of_their_own() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("copies", &["sub/", "a.txt"]);
+    let dir = h.dir.clone();
+    h.look(move |app, win| {
+        with_ops(app, win);
+        for _ in 0..2 {
+            let items = vec![dir.join("a.txt"), dir.join("sub")];
+            app.submit(win, files::FileOp::Copy, items, Some(dir.clone()), true);
+            ops_done(app, win);
+        }
+        assert_eq!(
+            shown(app),
+            [
+                "sub",
+                "sub - Copy",
+                "sub - Copy (2)",
+                "a - Copy (2).txt",
+                "a - Copy.txt",
+                "a.txt"
+            ]
+        );
+        // What the last one made is selected.
+        let mut now = chosen(app);
+        now.sort();
+        assert_eq!(now, ["a - Copy (2).txt", "sub - Copy (2)"]);
+    });
+    h.end();
+}
+
+#[test]
+fn cut_and_pasted_elsewhere_and_back() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("moves", &["sub/", "a.txt", "b.txt"]);
+    let dir = h.dir.clone();
+    h.look(move |app, win| {
+        with_ops(app, win);
+        let items = vec![dir.join("a.txt"), dir.join("b.txt")];
+        app.submit(win, files::FileOp::Move, items, Some(dir.join("sub")), true);
+        ops_done(app, win);
+        assert_eq!(shown(app), ["sub"]);
+        assert!(dir.join("sub").join("a.txt").is_file());
+    });
+    h.with(VK_CONTROL.0, b'Z' as u16);
+    let dir = h.dir.clone();
+    h.look(move |app, win| {
+        ops_done(app, win);
+        assert_eq!(shown(app), ["sub", "a.txt", "b.txt"]);
+        assert!(!dir.join("sub").join("a.txt").exists());
+    });
+    // And again.
+    h.with(VK_CONTROL.0, b'Y' as u16);
+    let dir = h.dir.clone();
+    h.look(move |app, win| {
+        ops_done(app, win);
+        assert_eq!(shown(app), ["sub"]);
+        assert!(dir.join("sub").join("b.txt").is_file());
+    });
+    h.end();
+}
+
+#[test]
+fn alt_and_arrows_go_through_the_folders() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("alt", &["one/", "two/"]);
+    std::fs::create_dir_all(h.dir.join("two").join("deep")).unwrap();
+    h.double_click(row(1));
+    h.double_click(row(0));
+    h.look(|app, _| assert!(app.model.cwd.ends_with("two\\deep")));
+    h.alt(VK_UP.0);
+    h.look(|app, _| {
+        assert!(app.model.cwd.ends_with("two"));
+        assert_eq!(chosen(app), ["deep"]);
+    });
+    h.alt(VK_UP.0);
+    h.look(|app, _| assert_eq!(chosen(app), ["two"]));
+    h.alt(VK_LEFT.0);
+    h.alt(VK_LEFT.0);
+    h.look(|app, _| assert!(app.model.cwd.ends_with("two\\deep")));
+    h.alt(VK_RIGHT.0);
+    h.look(|app, _| assert!(app.model.cwd.ends_with("two")));
+    h.side_button(1);
+    h.look(|app, _| assert!(app.model.cwd.ends_with("deep")));
+    h.side_button(2);
+    h.side_button(2);
+    h.look(|app, _| assert_eq!(chosen(app), ["two"]));
+    h.end();
+}
+
+#[test]
+fn sorted_then_into_a_folder_and_back() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let many: Vec<String> = (0..80).map(|i| format!("d{i:02}/")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let h = Hands::new("sorted", &many);
+    // By name, the other way around.
+    h.click((row(0).0, crate::COLS_Y + 15.0));
+    h.look(|app, _| assert_eq!(shown(app)[0], "d79"));
+    for _ in 0..4 {
+        h.key(VK_NEXT.0);
+    }
+    let was = Rc::new(RefCell::new((0.0, String::new())));
+    let w = was.clone();
+    h.look(move |app, _| {
+        assert!(
+            app.model.scroll > 100.0,
+            "{} {:?}",
+            app.model.scroll,
+            chosen(app)
+        );
+        *w.borrow_mut() = (app.model.scroll, chosen(app)[0].clone());
+    });
+    h.key(VK_RETURN.0);
+    let w = was.clone();
+    h.look(move |app, _| {
+        assert!(app.model.cwd.ends_with(&w.borrow().1));
+        assert_eq!(app.model.scroll, 0.0);
+    });
+    for back in [true, false] {
+        match back {
+            true => h.key(VK_BACK.0),
+            // Back into it, and forward again.
+            false => {
+                h.alt(VK_LEFT.0);
+                h.alt(VK_RIGHT.0);
+            }
+        }
+        let w = was.clone();
+        h.look(move |app, _| {
+            assert!(
+                app.model.descending && app.model.sort == crate::Sort::Name,
+                "{back}"
+            );
+            let (scroll, name) = w.borrow().clone();
+            let m = &app.model;
+            assert_eq!(
+                chosen(app),
+                [name],
+                "{back} {:?} {} {:?}",
+                m.cwd,
+                m.scroll,
+                m.selected
+            );
+            assert_eq!(app.model.scroll, scroll);
+        });
+    }
     h.end();
 }
