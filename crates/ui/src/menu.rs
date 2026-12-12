@@ -1,9 +1,10 @@
 //! A small glass context menu (dock apps and clock, Files items).
 //!
 //! Its own window and handler. The dock puts a [`Request`] into the shared [`Mailbox`] and
-//! posts [`SHOW`]; the menu posts [`PICKED`] back to the dock with the item id in `wparam`.
-//! Neither side calls into the other, so neither handler can be re-entered. The menu takes
-//! focus while open and closes on a pick, Esc, or a click anywhere else.
+//! posts [`SHOW`]; the menu posts [`PICKED`] back to the dock with the item id in `wparam`,
+//! or [`GONE`] when it closed without a pick. Neither side calls into the other, so neither
+//! handler can be re-entered. The menu takes focus while open and closes on a pick, Esc, or a
+//! click anywhere else.
 //!
 //! Submenus open beside their entry, in the same window (it grows to hold them): resting on
 //! the entry, a click, or the right arrow key.
@@ -21,6 +22,10 @@ pub const SHOW: u32 = WM_APP + 30;
 /// Posted to the requesting window: `wparam` = the picked item's id.
 pub const PICKED: u32 = WM_APP + 31;
 const FRAME: u32 = WM_APP + 32;
+/// Posted to the requesting window when the menu closed without a pick (Esc, a click
+/// elsewhere, another window taking the keyboard, Alt+F4): once for each [`SHOW`] that
+/// showed it, and never after a [`PICKED`].
+pub const GONE: u32 = WM_APP + 33;
 /// Resting on an entry opens its submenu, or closes another one's.
 const T_SUB: usize = 1;
 const SUB_MS: u32 = 170;
@@ -495,13 +500,25 @@ impl Menu {
         }
     }
 
+    /// Closes it without a pick.
     fn hide(&mut self, win: Win) {
+        self.close(win, None);
+    }
+
+    /// Closes it, and tells what was picked, or that it went.
+    fn close(&mut self, win: Win, picked: Option<usize>) {
         if self.visible {
             self.visible = false;
             win.kill_timer(T_SUB);
             win.set_visible(false);
             if let Some(s) = self.surface.take() {
                 s.put_away();
+            }
+            if let Some(to) = self.reply_to {
+                match picked {
+                    Some(id) => to.post(PICKED, id, 0),
+                    None => to.post(GONE, 0, 0),
+                }
             }
         }
     }
@@ -510,17 +527,11 @@ impl Menu {
         match self.levels.get(l).and_then(|x| x.entries.get(i)) {
             Some(Entry::Pinnable { id, pin, .. }) => {
                 let id = if self.on_pin { *pin } else { *id };
-                self.hide(win);
-                if let Some(to) = self.reply_to {
-                    to.post(PICKED, id, 0);
-                }
+                self.close(win, Some(id));
             }
             Some(Entry::Item { id, .. } | Entry::Rich { id, .. }) => {
                 let id = *id;
-                self.hide(win);
-                if let Some(to) = self.reply_to {
-                    to.post(PICKED, id, 0);
-                }
+                self.close(win, Some(id));
             }
             Some(Entry::Sub { .. } | Entry::Folder { .. }) => self.open_sub(win, l, i),
             _ => {}
@@ -695,6 +706,11 @@ impl Menu {
 impl WindowHandler for Menu {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
         match m.id {
+            // Alt+F4 while it has the keyboard, or a program closing it: as Esc does.
+            _ if m.is_close() => {
+                self.hide(win);
+                Some(0)
+            }
             SHOW => {
                 self.show(win);
                 Some(0)
@@ -932,6 +948,62 @@ mod tests {
             label: label.into(),
             danger: label == "Delete",
         }
+    }
+
+    /// Writes down what the menu tells its owner.
+    struct Told(Rc<RefCell<Vec<(u32, usize)>>>);
+
+    impl WindowHandler for Told {
+        fn on_message(&mut self, _: Win, m: Msg) -> Option<isize> {
+            if m.id != PICKED && m.id != GONE {
+                return None;
+            }
+            self.0.borrow_mut().push((m.id, m.wparam));
+            Some(0)
+        }
+    }
+
+    #[test]
+    fn the_menu_tells_when_it_goes() {
+        use crow_win32::{Window, WindowClass, WindowKind, WindowOptions};
+        crow_win32::window::keep_hidden(); // nothing is seen, nothing takes the keyboard
+        let class = WindowClass::register("CrowShell.MenuTest").unwrap();
+        let opts = WindowOptions {
+            title: String::new(),
+            kind: WindowKind::LayeredPopup,
+            width_dips: 1.0,
+            height_dips: 1.0,
+            no_redirection_bitmap: false,
+        };
+        let told = Rc::new(RefCell::new(Vec::new()));
+        let owner = Window::create(&class, &opts, Box::new(Told(told.clone()))).unwrap();
+        let mailbox: Mailbox = Default::default();
+        let menu = Menu::new(mailbox.clone()).unwrap();
+        let menu = Window::create(&class, &opts, Box::new(menu)).unwrap();
+        let send = |id: u32, wparam: usize| {
+            menu.win().post(id, wparam, 0);
+            assert_eq!(crow_win32::msg::handle_waiting(), None);
+        };
+        let open = || {
+            *mailbox.borrow_mut() = Some(Request {
+                entries: vec![item(1, "Open"), item(2, "Copy")],
+                at: (0, 0),
+                placement: Placement::AtCursor,
+                reply_to: owner.win(),
+            });
+            send(SHOW, 0);
+        };
+        open();
+        send(WM_KEYDOWN, VK_ESCAPE.0.into());
+        assert_eq!(*told.borrow(), [(GONE, 0)]);
+        send(WM_KEYDOWN, VK_ESCAPE.0.into()); // closed already: nothing more
+        open();
+        send(WM_CHAR, 'o' as usize);
+        assert_eq!(told.borrow()[1..], [(PICKED, 1)]);
+        open();
+        send(WM_SYSCOMMAND, SC_CLOSE);
+        assert_eq!(told.borrow()[2..], [(GONE, 0)]);
+        assert!(menu.win().hwnd().is_window());
     }
 
     #[test]

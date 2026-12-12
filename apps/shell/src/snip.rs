@@ -961,6 +961,11 @@ impl Snip {
 impl WindowHandler for Snip {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
         match m.id {
+            // Alt+F4 while it has the keyboard, or a program closing it: as Esc does.
+            _ if m.is_close() => {
+                self.close(win, true);
+                Some(0)
+            }
             SHOW => {
                 self.show(win);
                 Some(0)

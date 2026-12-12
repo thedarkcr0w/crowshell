@@ -231,15 +231,18 @@ impl Renderer {
         })
     }
 
-    /// The picture in a `CF_DIB` (clipboard) block.
+    /// The picture in a `CF_DIB` (clipboard) block, as large as it is (see
+    /// [`Renderer::decode_dib_within`] for what is refused).
     pub fn decode_dib(&self, dib: &[u8]) -> Result<Pixels> {
         self.decode_dib_within(dib, u32::MAX)
     }
 
     /// The picture in a `CF_DIB` block, made smaller where it is more than `most` pixels
-    /// either way. One that is to be made smaller and says it has more than
-    /// [`MOST_DIB_PIXELS`] is refused: run-length coded, a few bytes say a picture of
-    /// gigabytes, which WIC's decoder reads whole first.
+    /// either way. One that says it has more than [`MOST_DIB_PIXELS`] is refused (the error
+    /// says "too large" and its size) when it is to be made smaller, or when it has less than a
+    /// byte for each pixel: run-length coded, or cut short, a few bytes say a picture of
+    /// gigabytes, which WIC's decoder makes whole first. Any program can put one on the
+    /// clipboard.
     pub fn decode_dib_within(&self, dib: &[u8], most: u32) -> Result<Pixels> {
         let wic = self.wic()?;
         let file = bmp_file(dib).ok_or_else(crow_win32::Error::empty)?;
@@ -256,11 +259,13 @@ impl Renderer {
             let frame = decoder.GetFrame(0)?;
             let (mut w, mut h) = (0, 0);
             frame.GetSize(&mut w, &mut h)?;
-            let source: IWICBitmapSource = match crate::fit_within((w, h), (most, most)) {
+            let fit = crate::fit_within((w, h), (most, most));
+            let pixels = u64::from(w) * u64::from(h);
+            if pixels > MOST_DIB_PIXELS && (fit != (w, h) || (dib.len() as u64) < pixels) {
+                return Err(too_large(w, h));
+            }
+            let source: IWICBitmapSource = match fit {
                 fit if fit == (w, h) => frame.cast()?,
-                _ if u64::from(w) * u64::from(h) > MOST_DIB_PIXELS => {
-                    return Err(crow_win32::Error::empty());
-                }
                 (fw, fh) => {
                     let scaler = wic.CreateBitmapScaler()?;
                     scaler.Initialize(&frame, fw, fh, WICBitmapInterpolationModeFant)?;
@@ -407,10 +412,17 @@ pub fn on_white(data: &[u8]) -> Vec<u8> {
     v
 }
 
-/// A bitmap file around a `CF_DIB` block.
-/// The most pixels a DIB that is made smaller as it is read may say it has (8192 square).
+/// The most pixels a DIB may say it has when it is made smaller as it is read, or when it has
+/// fewer bytes than pixels (8192 square).
 pub const MOST_DIB_PIXELS: u64 = 8192 * 8192;
 
+/// What says a picture is refused for its size.
+fn too_large(w: u32, h: u32) -> crow_win32::Error {
+    let text = format!("the picture is too large ({w} \u{d7} {h} pixels)");
+    crow_win32::Error::new(windows::Win32::Foundation::E_OUTOFMEMORY, text)
+}
+
+/// A bitmap file around a `CF_DIB` block.
 fn bmp_file(dib: &[u8]) -> Option<Vec<u8>> {
     let word = |at: usize| Some(u32::from_le_bytes(dib.get(at..at + 4)?.try_into().ok()?));
     let header = word(0)?;
@@ -818,6 +830,38 @@ mod tests {
         let d = r.decode_dib(&crow_win32::capture::to_dib(&p)).unwrap();
         assert_eq!((d.width, d.height, d.data), (2, 1, p.data));
         assert!(r.decode_dib(&[1, 2, 3]).is_err());
+    }
+
+    /// A header that says a picture of 20,000 square, run-length coded in a few bytes, as any
+    /// program may put on the clipboard: refused at once, however large it may be shown.
+    #[test]
+    fn a_clipboard_picture_that_says_gigabytes_is_refused() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let dib = |w: u32, h: u32, compression: u32| {
+            let mut d = Vec::new();
+            for n in [40, w, h, 1 | 8 << 16, compression, 0, 0, 0, 2, 0] {
+                d.extend(u32::to_le_bytes(n));
+            }
+            d.extend([0, 0, 0, 0, 255, 255, 255, 0]); // black, white
+            d.extend([0, 1]); // the end of the picture
+            d
+        };
+        let bomb = dib(20_000, 20_000, 1);
+        let started = std::time::Instant::now();
+        for most in [u32::MAX, 16_384, 1024] {
+            let e = r.decode_dib_within(&bomb, most).unwrap_err();
+            assert!(e.message().contains("too large (20000 \u{d7} 20000"), "{e}");
+        }
+        assert!(r.decode_dib(&bomb).is_err());
+        // Uncompressed and cut short: the same.
+        assert!(r.decode_dib(&dib(9000, 9000, 0)).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // A small one in a few bytes is still read, also made smaller.
+        let small = r.decode_dib(&dib(300, 200, 1)).unwrap();
+        assert_eq!((small.width, small.height), (300, 200));
+        let smaller = r.decode_dib_within(&dib(300, 200, 1), 30).unwrap();
+        assert_eq!((smaller.width, smaller.height), (30, 20));
     }
 
     /// Pictures other programs made, damaged: an error at most.

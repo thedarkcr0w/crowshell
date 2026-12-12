@@ -297,6 +297,8 @@ struct State {
     picture: Cell<Option<Hwnd>>,
     /// Its frame is drawn as if the window were active, so an acrylic backdrop stays.
     look_active: Cell<bool>,
+    /// Closing it (Alt+F4, `WM_CLOSE`) hides it and never destroys it.
+    hide_on_close: Cell<bool>,
 }
 
 impl Drop for State {
@@ -333,6 +335,7 @@ impl Window {
             glass: Cell::new(None),
             picture: Cell::new(None),
             look_active: Cell::new(false),
+            hide_on_close: Cell::new(false),
         }));
 
         let (style, mut ex_style) = match opts.kind {
@@ -863,6 +866,22 @@ impl Win {
         }
     }
 
+    /// From now on a `WM_CLOSE` or `WM_SYSCOMMAND` `SC_CLOSE` (Alt+F4 while it has the
+    /// keyboard, or another program closing it) hides the window instead of destroying it:
+    /// for windows that are made once and shown again and again, the dock's panels. Its
+    /// handler hears it first, to hide as Esc does ([`Msg::is_close`]); whatever it answers,
+    /// the window is hidden then, and the message goes no further. Dropping the [`Window`]
+    /// still destroys it.
+    pub fn hide_on_close(self) {
+        // SAFETY: as in `set_custom_caption`: only a `Cell` of the window's live state.
+        unsafe {
+            let st = GetWindowLongPtrW(self.0.raw(), GWLP_USERDATA) as *const State;
+            if let Some(st) = st.as_ref() {
+                st.hide_on_close.set(true);
+            }
+        }
+    }
+
     /// The glass that follows this window.
     pub(crate) fn set_glass(self, pane: Option<Hwnd>) {
         // SAFETY: as in `set_custom_caption`: only a `Cell` of the window's live state.
@@ -1337,7 +1356,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         let _ = DRAWN_AT.try_with(|all| all.borrow_mut().retain(|x| x.0 != win.hwnd()));
     }
 
+    let closing = Msg {
+        id: msg,
+        wparam: wparam.0,
+        lparam: lparam.0,
+    };
     let result = match handled {
+        // Whatever its handler did with it: it is never destroyed by it.
+        _ if st.hide_on_close.get() && closing.is_close() => {
+            // SAFETY: our own live window; the return value is the previous visibility state.
+            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            LRESULT(0)
+        }
         Some(r) => LRESULT(r),
         // SAFETY: default processing with the original arguments.
         None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -1382,6 +1412,48 @@ mod tests {
             }
             Some(0)
         }
+    }
+
+    /// Answers nothing.
+    struct Quiet;
+
+    impl WindowHandler for Quiet {
+        fn on_message(&mut self, _: Win, _: Msg) -> Option<isize> {
+            None
+        }
+    }
+
+    #[test]
+    fn alt_f4_hides_a_panel_and_leaves_it_there() {
+        let class = WindowClass::register("CrowShell.CloseTest").unwrap();
+        let options = WindowOptions {
+            title: String::new(),
+            kind: WindowKind::LayeredPopup, // never given pixels: nothing is seen
+            width_dips: 1.0,
+            height_dips: 1.0,
+            no_redirection_bitmap: false,
+        };
+        let window = Window::create(&class, &options, Box::new(Quiet)).unwrap();
+        let win = window.win();
+        win.hide_on_close();
+        win.set_rect_px(-32000, -32000, -31999, -31999);
+        for (id, wparam) in [
+            (msg::WM_SYSCOMMAND, msg::SC_CLOSE),
+            (msg::WM_SYSCOMMAND, msg::SC_CLOSE | 3), // the low bits are Windows' own
+            (msg::WM_CLOSE, 0),
+        ] {
+            win.set_visible(true);
+            assert!(win.hwnd().is_visible());
+            win.post(id, wparam, 0);
+            assert_eq!(msg::handle_waiting(), None);
+            assert!(win.hwnd().is_window(), "{id:#x} destroyed it");
+            assert!(!win.hwnd().is_visible(), "{id:#x} left it seen");
+        }
+        // Without it a close still destroys the window, as always.
+        let other = Window::create(&class, &options, Box::new(Quiet)).unwrap();
+        other.win().post(msg::WM_CLOSE, 0, 0);
+        assert_eq!(msg::handle_waiting(), None);
+        assert!(!other.win().hwnd().is_window());
     }
 
     #[test]

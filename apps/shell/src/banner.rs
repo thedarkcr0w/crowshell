@@ -9,7 +9,7 @@
 //! The buttons a notification has are here (`notes`), and its box to answer in: a click in the
 //! box takes the keyboard (the window is activated then, and only then), Enter sends. The app
 //! is told on a worker; the card says "Telling ..." meanwhile, goes when that went well, and
-//! comes back saying why when it did not. Windows' Snooze is done here: the card comes back
+//! comes back saying why when it did not, or that it did not answer ([`notes::TELL_LIMIT`]). Windows' Snooze is done here: the card comes back
 //! after the minutes chosen (a one-shot timer to the next one), as long as the notification is
 //! still there; [`SNOOZE`] asks for that from the Win+N panel.
 
@@ -38,6 +38,8 @@ pub const BALLOON_GONE: u32 = WM_APP + 143;
 pub const SNOOZE: u32 = WM_APP + 144;
 const T_HIDE: usize = 1;
 const T_SNOOZE: usize = 2;
+/// An app told of a click has had its time ([`notes::TELL_LIMIT`]).
+const T_TELL: usize = 3;
 
 const W: f32 = 350.0;
 const MARGIN: f32 = 18.0;
@@ -163,6 +165,15 @@ impl Banner {
         } else if self.shown.is_some() {
             self.place(win);
             self.render(win);
+        }
+        self.arm_tell(win);
+    }
+
+    /// The one-shot timer to the moment the next app that is told of a click has had its time.
+    fn arm_tell(&self, win: Win) {
+        win.kill_timer(T_TELL);
+        if let Some(due) = self.notes.tell_due(Instant::now()) {
+            win.set_timer(T_TELL, (due.as_millis() as u32).max(10));
         }
     }
 
@@ -312,8 +323,10 @@ impl Banner {
             // The card stays and says so until the app answered.
             Does::App(_) if !act.opens => {
                 self.notes.blur();
-                self.notes.say(id, Some(Said::Busy), &self.renderer, W);
+                let now = Instant::now();
+                self.notes.say(id, Some(Said::Busy(now)), &self.renderer, W);
                 self.read(win, Ask::Do(act));
+                self.arm_tell(win);
                 self.place(win);
                 self.render(win);
                 self.start_clock(win);
@@ -449,6 +462,8 @@ impl WindowHandler for Banner {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
         let m = self.halves.join(m)?;
         match m.id {
+            // Alt+F4 while a reply is typed, or a program closing it: the banner goes.
+            _ if m.is_close() => self.hide(win),
             // What is there already is not news.
             WM_CREATE => {
                 self.read(win, Ask::Read);
@@ -463,6 +478,14 @@ impl WindowHandler for Banner {
             SNOOZE => self.snooze(win, m.wparam as u32, m.lparam as u32),
             WM_TIMER if m.wparam == T_HIDE => self.hide(win),
             WM_TIMER if m.wparam == T_SNOOZE => self.snoozed_back(win),
+            // The app never answered: its card comes back to say so.
+            WM_TIMER if m.wparam == T_TELL => {
+                if self.notes.unanswered(Instant::now(), &self.renderer, W) {
+                    self.found(win);
+                } else {
+                    self.arm_tell(win);
+                }
+            }
             WM_CHAR | WM_KEYDOWN if self.typed(win, &m) => {}
             WM_CHAR | WM_KEYDOWN => return None,
             // Clicked elsewhere: what was typed stays, and the card goes after a while.
@@ -532,7 +555,7 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
     b.shown = Some(match which.as_str() {
         "buttons" => 3,
         "reminder" => 6,
-        "reply" | "busy" | "failed" => 5,
+        "reply" | "busy" | "failed" | "silent" => 5,
         _ => 2,
     });
     if b.shown == Some(5) {
@@ -543,7 +566,7 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
         }
         b.notes.hover = Some(Hit::Button(5, 0));
         let said = match which.as_str() {
-            "busy" => Some(Said::Busy),
+            "busy" | "silent" => Some(Said::Busy(Instant::now())),
             "failed" => Some(Said::Failed("Class not registered.".into())),
             _ => None,
         };
@@ -551,6 +574,10 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
             b.notes.blur();
             b.notes.hover = None;
             b.notes.say(5, said, &b.renderer, W);
+        }
+        if which == "silent" {
+            let later = Instant::now() + notes::TELL_LIMIT;
+            b.notes.unanswered(later, &b.renderer, W);
         }
     }
     let card = b.card().ok_or_else(crow_win32::Error::empty)?;

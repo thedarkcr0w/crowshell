@@ -92,6 +92,8 @@ pub const SIZE_MINIMIZED: usize = 1;
 pub const SC_MINIMIZE: usize = 0xF020;
 pub const SC_MAXIMIZE: usize = 0xF030;
 pub const SC_RESTORE: usize = 0xF120;
+/// The window's Close: Alt+F4, or another program closing it as its title bar would.
+pub const SC_CLOSE: usize = 0xF060;
 /// Windows wants to start the screen saver.
 pub const SC_SCREENSAVE: usize = 0xF140;
 
@@ -112,6 +114,12 @@ pub struct Msg {
 }
 
 impl Msg {
+    /// A `WM_CLOSE`, or a `WM_SYSCOMMAND` `SC_CLOSE` (Alt+F4, the window menu's Close).
+    /// <https://learn.microsoft.com/en-us/windows/win32/menurc/wm-syscommand>
+    pub fn is_close(&self) -> bool {
+        self.id == WM_CLOSE || (self.id == WM_SYSCOMMAND && self.wparam & 0xFFF0 == SC_CLOSE)
+    }
+
     /// Client-area cursor position (physical pixels) for mouse messages.
     pub fn point(&self) -> (i32, i32) {
         let x = (self.lparam & 0xFFFF) as u16 as i16 as i32;

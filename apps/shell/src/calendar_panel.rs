@@ -14,6 +14,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
 
 use crow_config::Edge;
 use crow_render::{Align, Canvas, Color, LayeredSurface, Rect, Renderer, TextStyle};
@@ -45,6 +46,8 @@ pub const KEPT_ONE: u32 = WM_APP + 88;
 const MOST: usize = 20;
 /// The moment between a change and reading the list (several changes come together).
 const T_READ: usize = 0x4E01;
+/// An app told of a click has had its time ([`notes::TELL_LIMIT`]).
+const T_TELL: usize = 0x4E02;
 const READ_MS: u32 = 400;
 /// Changes that turn out to be about something else (tiles, badges) are looked at less and
 /// less soon, but always within this time.
@@ -376,6 +379,14 @@ impl Panel {
         self.tell();
     }
 
+    /// The one-shot timer to the moment the next app that is told of a click has had its time.
+    fn arm_tell(&self, win: Win) {
+        win.kill_timer(T_TELL);
+        if let Some(due) = self.notes.tell_due(Instant::now()) {
+            win.set_timer(T_TELL, (due.as_millis() as u32).max(10));
+        }
+    }
+
     fn pick_note(&mut self, win: Win, h: notes::Hit) {
         match h {
             notes::Hit::Clear => {
@@ -443,8 +454,10 @@ impl Panel {
             Does::Goes => self.forget(win, vec![id]),
             Does::App(_) if !act.opens => {
                 self.notes.blur();
-                self.notes.say(id, Some(Said::Busy), &self.renderer, W);
+                let now = Instant::now();
+                self.notes.say(id, Some(Said::Busy(now)), &self.renderer, W);
                 self.read(win, Ask::Do(act));
+                self.arm_tell(win);
             }
             _ => {
                 self.read(win, Ask::Do(act));
@@ -840,6 +853,11 @@ impl WindowHandler for Panel {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
         let m = self.halves.join(m)?;
         match m.id {
+            // Alt+F4 while it has the keyboard, or a program closing it: as Esc does.
+            _ if m.is_close() => {
+                self.hide(win);
+                Some(0)
+            }
             WM_CREATE => {
                 self.listen(win);
                 None
@@ -849,6 +867,15 @@ impl WindowHandler for Panel {
                     self.read_armed = true;
                     win.set_timer(T_READ, self.read_ms);
                 }
+                Some(0)
+            }
+            // The app never answered: the card says so, and its buttons work again.
+            WM_TIMER if m.wparam == T_TELL => {
+                if self.notes.unanswered(Instant::now(), &self.renderer, W) && self.visible {
+                    self.place(win);
+                    self.request_frame(win);
+                }
+                self.arm_tell(win);
                 Some(0)
             }
             WM_TIMER if m.wparam == T_READ => {

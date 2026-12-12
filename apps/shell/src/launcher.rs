@@ -1969,6 +1969,11 @@ impl WindowHandler for Launcher {
             return Some(0);
         };
         match m.id {
+            // Alt+F4 while it has the keyboard, or a program closing it: as Esc does.
+            _ if m.is_close() => {
+                self.hide(win);
+                Some(0)
+            }
             TOGGLE => {
                 if self.visible {
                     self.hide(win);
@@ -2006,8 +2011,8 @@ impl WindowHandler for Launcher {
                 self.context_picked(win, m.wparam);
                 Some(0)
             }
-            WM_TIMER if m.wparam == context::TIMER => {
-                self.watch_context(win);
+            crow_ui::menu::GONE => {
+                self.context_gone(win);
                 Some(0)
             }
             WM_RBUTTONUP => {

@@ -43,9 +43,6 @@ const IMAGE_CARD: f32 = 132.0;
 const GAP: f32 = 8.0;
 
 const MENU_CLASS: &str = "CrowShell.ClipboardMenu";
-/// While a card's menu is open: whether the user went elsewhere from there.
-const T_MENU: usize = 7;
-const MENU_MS: u32 = 250;
 const MI_PASTE: usize = 1;
 const MI_PIN: usize = 2;
 const MI_DELETE: usize = 3;
@@ -614,7 +611,6 @@ impl Panel {
         });
         self.menu_for = Some(id);
         w.win().post(menu::SHOW, 0, 0);
-        win.set_timer(T_MENU, MENU_MS);
     }
 
     /// Whether this window is the menu, which is open over the panel.
@@ -623,11 +619,11 @@ impl Panel {
         self.menu_for.is_some() && h.is_some() && h == menu
     }
 
-    /// The menu is gone: so is the panel, unless the user is back in it.
-    fn watch_menu(&mut self, win: Win) {
+    /// The menu went without a pick: so does the panel, unless the user is back in it.
+    fn menu_gone(&mut self, win: Win) {
         let menu = self.menu.as_ref();
-        if !menu.is_some_and(|(w, _, _)| w.win().hwnd().is_visible()) {
-            win.kill_timer(T_MENU);
+        // (Not one that was opened again meanwhile.)
+        if self.menu_for.is_some() && !menu.is_some_and(|(w, _, _)| w.win().hwnd().is_visible()) {
             self.menu_for = None;
             if crow_win32::hwnd::foreground() != Some(win.hwnd()) {
                 self.hide(win);
@@ -636,7 +632,6 @@ impl Panel {
     }
 
     fn menu_picked(&mut self, win: Win, what: usize) {
-        win.kill_timer(T_MENU);
         let Some(id) = self.menu_for.take() else {
             return;
         };
@@ -688,6 +683,11 @@ impl WindowHandler for Panel {
             return Some(0);
         };
         match m.id {
+            // Alt+F4 while it has the keyboard, or a program closing it: as Esc does.
+            _ if m.is_close() => {
+                self.hide(win);
+                Some(0)
+            }
             SHOW => {
                 self.show(win);
                 Some(0)
@@ -715,8 +715,8 @@ impl WindowHandler for Panel {
                 }
                 None
             }
-            WM_TIMER if m.wparam == T_MENU => {
-                self.watch_menu(win);
+            menu::GONE => {
+                self.menu_gone(win);
                 Some(0)
             }
             menu::PICKED => {

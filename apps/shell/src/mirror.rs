@@ -61,6 +61,13 @@ impl Handler {
 impl WindowHandler for Handler {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
         match m.id {
+            // Alt+F4 means the PC, as on the main dock; nothing closes a dock but its Quit.
+            _ if m.is_close() => {
+                if m.id == WM_SYSCOMMAND {
+                    self.main.post(WM_SYSCOMMAND, SC_CLOSE, 0);
+                }
+                Some(0)
+            }
             WM_MOUSEMOVE => {
                 if !self.tracking {
                     win.track_mouse_leave();
