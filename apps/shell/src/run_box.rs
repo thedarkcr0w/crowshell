@@ -1,6 +1,7 @@
 //! The Run window (Win+R, `run.box`): a line to type a program, folder, document or address
 //! in, with what was run before and what fits the letters typed so far under it. Up and Down
-//! go through them, Tab takes the first; Ctrl+Shift+Enter runs as an administrator.
+//! go through them, Tab takes the first; Ctrl+Shift+Enter runs as an administrator, Alt+B
+//! browses (Windows' Run window has the same).
 //!
 //! Its own window and handler; the dock posts [`SHOW`] with the place in the [`Mailbox`].
 
@@ -676,6 +677,11 @@ impl WindowHandler for RunBox {
                     }
                 }
             }
+            // Alt+B: Browse…, and no beep for the letter.
+            WM_SYSKEYDOWN if m.vkey() == 0x42 && !self.choosing && !m.repeated() => {
+                self.browse(win)
+            }
+            WM_SYSCHAR if matches!(m.wparam, 0x42 | 0x62) => {}
             WM_MOUSEMOVE => {
                 let (id, _) = self.find(win, &m);
                 if id != self.hover {
