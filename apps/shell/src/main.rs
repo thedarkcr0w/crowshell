@@ -1575,6 +1575,12 @@ impl App {
         all.any(|(h, r)| Some(*h) == front || Some(*r) == banners_on)
     }
 
+    /// The window in front fills its display: a game, a film.
+    pub(crate) fn full_in_front(&self) -> bool {
+        let front = crow_win32::hwnd::foreground();
+        self.fullscreen.iter().any(|(h, _)| Some(*h) == front)
+    }
+
     /// Shows a message as a banner, unless something fills the screen; whether it did.
     pub(crate) fn show_banner(&mut self, b: banner::Balloon) -> bool {
         if self.settings.quiet_fullscreen && self.filled() {
