@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{E_ACCESSDENIED, GENERIC_WRITE};
 use windows::Win32::Graphics::Imaging::{
     GUID_ContainerFormatBmp, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
-    GUID_ContainerFormatTiff, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA,
-    GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameDecode, IWICBitmapFrameEncode, IWICBitmapSource,
-    IWICMetadataBlockReader, IWICMetadataBlockWriter, IWICMetadataQueryReader,
-    IWICMetadataQueryWriter, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache,
-    WICBitmapPaletteTypeMedianCut,
+    GUID_ContainerFormatTiff, GUID_MetadataFormatChunkcHRM, GUID_MetadataFormatChunkgAMA,
+    GUID_MetadataFormatChunkiCCP, GUID_MetadataFormatUnknown, GUID_WICPixelFormat24bppBGR,
+    GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameDecode,
+    IWICBitmapFrameEncode, IWICBitmapSource, IWICMetadataBlockReader, IWICMetadataBlockWriter,
+    IWICMetadataQueryReader, IWICMetadataQueryWriter, WICBitmapDitherTypeNone,
+    WICBitmapEncoderNoCache, WICBitmapPaletteTypeMedianCut,
 };
 use windows::Win32::System::Com::StructuredStorage::{IPropertyBag2, PROPBAG2, PROPVARIANT};
 use windows::Win32::System::Variant::VARIANT;
@@ -163,6 +164,26 @@ unsafe fn copy_metadata(
         let kind = w.GetContainerFormat()?;
         if there.GetContainerFormat()? == kind {
             here.InitializeFromBlockReader(&there)?;
+            // The pixels are sRGB now. A color profile of the old ones would turn them again
+            // (a photo in Display P3 or Adobe RGB came out too bright), and what WIC does not
+            // know of a JPEG (its profile is one, multi-picture offsets another) is not true
+            // of a new one.
+            let jpeg = kind == GUID_ContainerFormatJpeg;
+            let stale = |f: GUID| {
+                [
+                    GUID_MetadataFormatChunkiCCP,
+                    GUID_MetadataFormatChunkgAMA,
+                    GUID_MetadataFormatChunkcHRM,
+                ]
+                .contains(&f)
+                    || (jpeg && f == GUID_MetadataFormatUnknown)
+            };
+            for i in (0..here.GetCount()?).rev() {
+                let format = here.GetWriterByIndex(i).and_then(|w| w.GetMetadataFormat());
+                if format.is_ok_and(stale) {
+                    here.RemoveWriterByIndex(i)?;
+                }
+            }
         } else if kind == GUID_ContainerFormatJpeg {
             let q = from.GetMetadataQueryReader()?;
             if let Some(v) = get(&q, "/ifd") {
@@ -185,8 +206,11 @@ unsafe fn copy_metadata(
                 }
             }
         }
-        let thumb = crow_win32::wide("/app1/thumb");
-        let _ = w.RemoveMetadataByName(PCWSTR(thumb.as_ptr()));
+        // TIFF keeps its profile among its tags.
+        for name in ["/app1/thumb", "/ifd/{ushort=34675}"] {
+            let name = crow_win32::wide(name);
+            let _ = w.RemoveMetadataByName(PCWSTR(name.as_ptr()));
+        }
     }
     Ok(())
 }
@@ -260,6 +284,82 @@ mod tests {
             frame.Commit().unwrap();
             e.Commit().unwrap();
         }
+    }
+
+    /// Writes a picture that has a color profile in it.
+    fn profiled(r: &Renderer, path: &Path, kind: GUID) {
+        let wic = r.wic().unwrap();
+        let p = picture(8, 8);
+        let windows = std::env::var("SystemRoot").unwrap();
+        let icc = format!(r"{windows}\System32\spool\drivers\color\sRGB Color Space Profile.icm");
+        // SAFETY: as in `write_edited`; the profile's name outlives its call.
+        unsafe {
+            let src = wic
+                .CreateBitmapFromMemory(8, 8, &GUID_WICPixelFormat32bppPBGRA, 32, &p.data)
+                .unwrap();
+            let name = crow_win32::wide(&path.to_string_lossy());
+            let stream = wic.CreateStream().unwrap();
+            stream
+                .InitializeFromFilename(PCWSTR(name.as_ptr()), GENERIC_WRITE.0)
+                .unwrap();
+            let e = wic.CreateEncoder(&kind, core::ptr::null()).unwrap();
+            e.Initialize(&stream, WICBitmapEncoderNoCache).unwrap();
+            let mut frame: Option<IWICBitmapFrameEncode> = None;
+            e.CreateNewFrame(&mut frame, core::ptr::null_mut()).unwrap();
+            let frame = frame.unwrap();
+            frame.Initialize(None).unwrap();
+            frame.SetSize(8, 8).unwrap();
+            let mut f = GUID_WICPixelFormat24bppBGR;
+            frame.SetPixelFormat(&mut f).unwrap();
+            let context = wic.CreateColorContext().unwrap();
+            let icc = crow_win32::wide(&icc);
+            context
+                .InitializeFromFilename(PCWSTR(icc.as_ptr()))
+                .unwrap();
+            frame.SetColorContexts(&[Some(context)]).unwrap();
+            let c = wic.CreateFormatConverter().unwrap();
+            let (none, median) = (WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut);
+            c.Initialize(&src, &f, none, None, 0.0, median).unwrap();
+            let s: IWICBitmapSource = c.cast().unwrap();
+            frame.WriteSource(&s, core::ptr::null()).unwrap();
+            frame.Commit().unwrap();
+            e.Commit().unwrap();
+        }
+    }
+
+    fn profiles(r: &Renderer, path: &Path) -> u32 {
+        let d = r.decoder(&path.to_string_lossy()).unwrap();
+        let mut n = 0;
+        // SAFETY: live objects; no contexts are asked for, only how many there are.
+        unsafe {
+            d.GetFrame(0)
+                .unwrap()
+                .GetColorContexts(&mut [], &mut n)
+                .unwrap();
+        }
+        n
+    }
+
+    /// What is saved is sRGB, and says no other profile.
+    #[test]
+    fn no_old_color_profile() {
+        let _com = crow_win32::com::init_mta();
+        let r = Renderer::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("crow-profiled-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, kind) in [
+            ("a.jpg", GUID_ContainerFormatJpeg),
+            ("a.png", GUID_ContainerFormatPng),
+            ("a.tif", GUID_ContainerFormatTiff),
+        ] {
+            let from = dir.join(name);
+            profiled(&r, &from, kind);
+            assert_eq!(profiles(&r, &from), 1, "{name}");
+            let to = dir.join(format!("edited-{name}"));
+            r.save_edited(&from, &to, &picture(8, 8)).unwrap();
+            assert_eq!(profiles(&r, &to), 0, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn number(r: &Renderer, path: &Path, name: &str) -> Option<u32> {
