@@ -398,6 +398,9 @@ struct Clock {
     asking: bool,
     hidden: bool,
     file: Option<PathBuf>,
+    /// Its file was read, or there was none: it may be written. (Not when it is there and
+    /// could not be read: the alarms in it would be lost.)
+    keep: bool,
 }
 
 impl Clock {
@@ -432,6 +435,7 @@ impl Clock {
             asking: false,
             hidden: false,
             file,
+            keep: true,
         })
     }
 
@@ -507,12 +511,27 @@ impl Clock {
         s
     }
 
+    /// Reads what was kept: a letter that is damaged costs its line, not the others.
+    fn read_kept(&mut self) {
+        let Some(p) = self.file.clone() else { return };
+        match std::fs::read(&p) {
+            Ok(b) => self.load(&String::from_utf8_lossy(&b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!("{}: {e}", p.display());
+                self.keep = false;
+            }
+        }
+    }
+
     fn save(&self) {
         let Some(p) = &self.file else { return };
         if let Some(d) = p.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        if let Err(e) = crow_win32::saving::whole_with(p, self.to_text().as_bytes()) {
+        if !self.keep {
+            eprintln!("{} could not be read: it stays as it is", p.display());
+        } else if let Err(e) = crow_win32::saving::whole_with(p, self.to_text().as_bytes()) {
             eprintln!("{}: {e}", p.display());
         }
         // Not only at the end, which is not told of when the power fails.
@@ -1863,11 +1882,7 @@ fn main() -> ExitCode {
         let file = std::env::var_os("LOCALAPPDATA")
             .map(|d| PathBuf::from(d).join("CrowShell").join("clock"));
         let mut c = Clock::new(&r, page, file)?;
-        if let Some(p) = &c.file
-            && let Ok(s) = std::fs::read_to_string(p)
-        {
-            c.load(&s);
-        }
+        c.read_kept();
         let due = c.file.as_deref().map(due::take).unwrap_or_default();
         if !c.came(&due) && ring {
             return Ok(());
@@ -1926,6 +1941,43 @@ mod tests {
         assert_eq!(a(0, 0b011_1110).days_text(), "On weekdays");
         assert_eq!(a(0, 0b000_1010).days_text(), "Mo, We");
         assert_eq!(a(0, 0b000_0011).days_text(), "Mo, Su");
+    }
+
+    /// The alarms are not lost to a file another program holds when Clock starts (they would
+    /// not ring), nor to a damaged letter in it.
+    #[test]
+    fn alarms_kept_are_not_lost() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("crow-clock-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("clock");
+        let with = || Clock::new(&Renderer::new().unwrap(), Page::Alarm, Some(f.clone())).unwrap();
+        let mut c = with();
+        c.alarms = vec![Alarm {
+            at: 420,
+            days: 127,
+            on: true,
+            ..Alarm::default()
+        }];
+        c.save();
+        let mut b = std::fs::read(&f).unwrap();
+        b.extend(b"\xC3=\n");
+        std::fs::write(&f, &b).unwrap();
+        let mut back = with();
+        back.read_kept();
+        assert_eq!(back.alarms.len(), 1);
+        assert_eq!((back.alarms[0].at, back.alarms[0].days), (420, 127));
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&f)
+            .unwrap();
+        let mut other = with();
+        other.read_kept();
+        drop(held);
+        other.save();
+        assert_eq!(std::fs::read(&f).unwrap(), b);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
