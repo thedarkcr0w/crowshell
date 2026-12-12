@@ -383,15 +383,21 @@ impl Model {
     // --- What is listed ---
 
     fn refresh(&mut self) {
+        // What is on a network share or a stick is not looked at: of a share that is gone
+        // Windows says nothing for 20 s, and the dock would wait that long. Started, it says.
+        let near = |p: &Path| files::is_on_fixed_drive(&p.to_string_lossy());
         self.pins = programs::pins();
-        self.pins.retain(|p| Path::new(&p.path).exists());
+        self.pins.retain(|p| {
+            let p = Path::new(&p.path);
+            !near(p) || p.exists()
+        });
         let pinned: Vec<String> = self.pins.iter().map(Pin::key).collect();
         self.used = Usage::load()
             .top(24)
             .into_iter()
             .filter(|p| !pinned.contains(&p.to_lowercase()))
             .map(PathBuf::from)
-            .filter(|p| p.is_file())
+            .filter(|p| !near(p) || p.is_file())
             .filter(|p| !launcher::hides_windows() || !programs::windows_own(p))
             .map(|p| (name_of(&p), p))
             .collect();
