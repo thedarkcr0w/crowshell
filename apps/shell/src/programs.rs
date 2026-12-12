@@ -86,7 +86,7 @@ fn tidy(tree: &mut Vec<Node>) {
     tree.sort_by(|a, b| {
         a.is_folder()
             .cmp(&b.is_folder())
-            .then_with(|| files::natural(&a.name, &b.name))
+            .then_with(|| crate::quick::by_name(&a.name, &b.name))
     });
 }
 

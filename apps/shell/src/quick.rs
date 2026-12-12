@@ -237,9 +237,14 @@ fn list(dir: &Path) -> std::io::Result<Vec<(PathBuf, bool)>> {
         .collect();
     v.sort_by(|a, b| {
         b.1.cmp(&a.1)
-            .then_with(|| files::natural(&label(&a.0, a.1), &label(&b.0, b.1)))
+            .then_with(|| by_name(&label(&a.0, a.1), &label(&b.0, b.1)))
     });
     Ok(v)
+}
+
+/// Names in Explorer's order: "kt" after "Ghost" and before "Windows", "file2" before "file10".
+pub(crate) fn by_name(a: &str, b: &str) -> std::cmp::Ordering {
+    files::natural(&a.to_lowercase(), &b.to_lowercase()).then_with(|| files::natural(a, b))
 }
 
 impl App {
@@ -428,6 +433,28 @@ pub fn snapshot(path: &str, dir: &str) -> crow_win32::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_are_in_explorers_order() {
+        let mut v = [
+            "Windows",
+            "kt",
+            "Ghost Toolbox",
+            "colibri-main",
+            "file10",
+            "File2",
+        ];
+        v.sort_by(|a, b| by_name(a, b));
+        let want = [
+            "colibri-main",
+            "File2",
+            "file10",
+            "Ghost Toolbox",
+            "kt",
+            "Windows",
+        ];
+        assert_eq!(v, want);
+    }
 
     #[test]
     fn shortcuts_go_without_the_end_of_their_name() {

@@ -40,6 +40,8 @@ const HEAD: f32 = 40.0;
 const MAX_TILE: f32 = 420.0;
 const LEAST_TILE: f32 = 120.0;
 const ASPECT: f32 = 0.6;
+/// The least room a tile's title is drawn in (DIPs): a letter and the ellipsis.
+const LEAST_TITLE: f32 = 24.0;
 
 /// A desktop in the strip.
 pub struct Card {
@@ -585,12 +587,16 @@ impl TaskView {
                 (true, _) => 40.0,
                 _ => 12.0,
             };
-            c.text(
-                &utf16(if t.title.is_empty() { &t.app } else { &t.title }),
-                &self.title,
-                Rect::new(r.x + 42.0, r.y + 4.0, r.w - 42.0 - close_w, 32.0),
-                if sel || hover { TEXT } else { MUTED },
-            );
+            // On a small tile beside its buttons there is no room for a word: not a cut letter.
+            let room = r.w - 42.0 - close_w;
+            if room >= LEAST_TITLE {
+                c.text(
+                    &utf16(if t.title.is_empty() { &t.app } else { &t.title }),
+                    &self.title,
+                    Rect::new(r.x + 42.0, r.y + 4.0, room, 32.0),
+                    if sel || hover { TEXT } else { MUTED },
+                );
+            }
             if t.thumb.is_none() {
                 c.fill_round_rect(self.thumb_area(k), 10.0, Color::rgba(0, 0, 0, 0.3));
             }

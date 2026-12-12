@@ -220,6 +220,37 @@ fn orientation_label(o: Orientation) -> &'static str {
     }
 }
 
+/// How much of a row the text needs before its pills go below it.
+const TEXT_ROOM: f32 = 180.0;
+
+/// A row with pills of these widths at its right: beside its text where they leave it room,
+/// else below it, in a row that is taller for them.
+fn pills_row(row: Rect, widths: &[f32]) -> (Rect, Vec<Rect>) {
+    let total = widths.iter().sum::<f32>() + 4.0 * (widths.len().max(1) - 1) as f32;
+    let below = row.w - 14.0 - total - 28.0 < TEXT_ROOM;
+    let (row, y) = match below {
+        true => (
+            Rect::new(row.x, row.y, row.w, ROW_H + 36.0),
+            row.y + ROW_H - 8.0,
+        ),
+        false => (row, row.y + (ROW_H - 30.0) / 2.0),
+    };
+    let mut x = row.right() - 14.0 - total;
+    let rects = widths.iter().map(|&w| {
+        let r = Rect::new(x, y, w, 30.0);
+        x += w + 4.0;
+        r
+    });
+    (row, rects.collect())
+}
+
+/// Where the text of a row whose first pill is `first` ends.
+fn beside(row: Rect, first: Option<Rect>) -> f32 {
+    first
+        .filter(|p| p.y < row.y + ROW_H / 2.0)
+        .map_or(row.right(), |p| p.x)
+}
+
 /// The number Windows gives a display ("\\.\DISPLAY2" is 2), or its place in the list.
 fn number(o: &Output, i: usize) -> String {
     let digits: String = o
@@ -388,41 +419,22 @@ impl DisplayPage {
         let rate_pills = rates.into_iter().zip(rate_rects).collect();
         y = after + GAP;
 
-        let orient_row = Rect::new(area.x, y, area.w, ROW_H);
         // In a small window the text of the row gets its share.
         let widths = match area.w < 620.0 {
             true => [78.0, 62.0, 124.0, 108.0],
             false => [92.0, 82.0, 142.0, 128.0],
         };
-        let total: f32 = widths.iter().sum::<f32>() + 3.0 * 4.0;
-        let mut x = orient_row.right() - 14.0 - total;
-        let orient_pills = Orientation::ALL
-            .iter()
-            .zip(widths)
-            .map(|(o, w)| {
-                let r = Rect::new(x, orient_row.y + (ROW_H - 30.0) / 2.0, w, 30.0);
-                x += w + 4.0;
-                (*o, r)
-            })
-            .collect();
-        y += ROW_H + GAP;
+        let (orient_row, at) = pills_row(Rect::new(area.x, y, area.w, ROW_H), &widths);
+        let orient_pills = Orientation::ALL.iter().copied().zip(at).collect();
+        y += orient_row.h + GAP;
 
         let scale_row = Rect::new(area.x, y, area.w, ROW_H);
         y += ROW_H + GAP;
         heads.push((y, "Multiple displays and HDR"));
         y += HEAD;
-        let project_row = Rect::new(area.x, y, area.w, ROW_H);
-        let w = 104.0;
-        let x0 = project_row.right() - 14.0 - 4.0 * (w + 4.0) + 4.0;
-        let project_pills = Project::ALL
-            .into_iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let x = x0 + i as f32 * (w + 4.0);
-                (p, Rect::new(x, y + (ROW_H - 30.0) / 2.0, w, 30.0))
-            })
-            .collect();
-        y += ROW_H + GAP;
+        let (project_row, at) = pills_row(Rect::new(area.x, y, area.w, ROW_H), &[104.0; 4]);
+        let project_pills = Project::ALL.into_iter().zip(at).collect();
+        y += project_row.h + GAP;
         let primary_row = Rect::new(area.x, y, area.w, ROW_H);
         y += ROW_H + GAP;
         let hdr_row = Rect::new(area.x, y, area.w, ROW_H);
@@ -1063,10 +1075,7 @@ impl DisplayPage {
 
         // Orientation.
         c.fill_round_rect(l.orient_row, 12.0, CARD);
-        let first = l
-            .orient_pills
-            .first()
-            .map_or(l.orient_row.right(), |p| p.1.x);
+        let first = beside(l.orient_row, l.orient_pills.first().map(|p| p.1));
         self.row_text(
             c,
             l.orient_row,
@@ -1107,7 +1116,7 @@ impl DisplayPage {
 
         // Which displays show what (Win+P).
         c.fill_round_rect(l.project_row, 12.0, CARD);
-        let first = l.project_pills.first().map_or(0.0, |p| p.1.x);
+        let first = beside(l.project_row, l.project_pills.first().map(|p| p.1));
         let sub = "What each one shows";
         self.row_text(c, l.project_row, "Displays", sub, first);
         for (p, r) in &l.project_pills {
