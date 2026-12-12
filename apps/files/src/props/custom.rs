@@ -257,13 +257,20 @@ fn set_icon(folder: &Path, icon: Option<&Icon>) -> Result<(), String> {
             std::fs::remove_file(&ini).map_err(|e| format!("Can't change its desktop.ini: {e}"))?;
         }
     } else {
-        if before.is_some() {
+        let had = fileinfo::attributes(&ini).ok().filter(|_| before.is_some());
+        if had.is_some() {
             fileinfo::set_attributes(&ini, 0, READ_ONLY)
                 .map_err(|e| failed("Can't change its desktop.ini", &e))?;
         }
-        // By way of a new one, which also tells those who watch the folder that it changed.
-        crow_win32::saving::whole_with(&ini, &encode(&new))
-            .map_err(|e| format!("Can't write its desktop.ini: {e}"))?;
+        // By way of a new one, which takes its place keeping what Windows knows of it (who
+        // may change it, when it was made), and tells those who watch the folder.
+        if let Err(e) = crow_win32::saving::over_with(&ini, &encode(&new)) {
+            // As it was.
+            if let Some(a) = had.filter(|a| a & READ_ONLY != 0) {
+                let _ = fileinfo::set_attributes(&ini, a & READ_ONLY, 0);
+            }
+            return Err(format!("Can't write its desktop.ini: {e}"));
+        }
         fileinfo::set_attributes(&ini, HIDDEN | SYSTEM, 0)
             .map_err(|e| failed("Can't hide its desktop.ini", &e))?;
         // Or Windows doesn't look into it.
@@ -629,6 +636,47 @@ mod tests {
         assert!(c.counting && c.count == 0);
         c.counted("b.dll".into(), 7);
         assert!(!c.counting && c.count == 7 && c.pictures.len() == 7);
+    }
+
+    /// A desktop.ini that can't be written now stays as it was, read-only too; one that can
+    /// keeps what it had: its other lines, its attributes, when it was made.
+    #[test]
+    fn a_desktop_ini_that_is_held() {
+        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+        let dir = std::env::temp_dir().join(format!("crow-custom-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = ini_of(&dir);
+        let text = "[.ShellClassInfo]\r\nLocalizedResourceName=@shell32.dll,-21770\r\n";
+        std::fs::write(&ini, text).unwrap();
+        let made = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let f = std::fs::OpenOptions::new().write(true).open(&ini).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_created(made))
+            .unwrap();
+        drop(f);
+        let all = READ_ONLY | HIDDEN | SYSTEM;
+        fileinfo::set_attributes(&ini, all, 0).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&ini)
+            .unwrap();
+        let icon = (system_file("shell32.dll"), 4);
+        assert!(set_icon(&dir, Some(&icon)).is_err());
+        assert_eq!(fileinfo::attributes(&ini).unwrap() & all, all);
+        drop(held);
+        set_icon(&dir, Some(&icon)).unwrap();
+        let b = std::fs::read(&ini).unwrap();
+        assert!(decode(&b).contains("LocalizedResourceName=@shell32.dll,-21770"));
+        assert_eq!(
+            fileinfo::attributes(&ini).unwrap() & (HIDDEN | SYSTEM),
+            HIDDEN | SYSTEM
+        );
+        assert_eq!(std::fs::metadata(&ini).unwrap().created().unwrap(), made);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = fileinfo::set_attributes(&dir, 0, READ_ONLY);
+        let _ = fileinfo::set_attributes(&ini, 0, all);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// In a folder of the test's own: written, read back, and taken away again.
