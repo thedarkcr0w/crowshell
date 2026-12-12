@@ -25,7 +25,12 @@ enum Step {
     /// A key is held from now on, or let go.
     Hold(u16, bool),
     Look(Check),
+    /// Until something is so: the window goes on meanwhile, timers too. (When it began.)
+    Wait(Box<dyn Fn(&mut App) -> bool>, Option<std::time::Instant>),
 }
+
+/// The timer of a step that waits.
+const WAIT: usize = 0x7E57;
 
 type Steps = Rc<RefCell<VecDeque<Step>>>;
 
@@ -37,6 +42,11 @@ struct Probe {
 
 impl WindowHandler for Probe {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        if m.id == WM_TIMER && m.wparam == WAIT {
+            win.kill_timer(WAIT);
+            win.post(NEXT, 0, 0);
+            return Some(0);
+        }
         if m.id != NEXT {
             return self.app.on_message(win, m);
         }
@@ -55,6 +65,17 @@ impl WindowHandler for Probe {
             Some(Step::Post(id, w, l)) => win.post(id, w, l),
             Some(Step::Hold(vk, down)) => msg::pretend_key(vk, down),
             Some(Step::Look(check)) => check(&mut self.app, win),
+            Some(Step::Wait(done, began)) => {
+                if !done(&mut self.app) {
+                    let began = began.unwrap_or_else(std::time::Instant::now);
+                    assert!(began.elapsed().as_secs() < 20, "it never was");
+                    self.steps
+                        .borrow_mut()
+                        .push_front(Step::Wait(done, Some(began)));
+                    win.set_timer(WAIT, 20);
+                    return Some(0);
+                }
+            }
             None => return Some(0),
         }
         win.post(NEXT, 0, 0);
@@ -166,6 +187,11 @@ impl Hands {
 
     fn look(&self, f: impl FnOnce(&mut App, Win) + 'static) {
         self.step(Step::Look(Box::new(f)));
+    }
+
+    /// Waits until something is so, while the window goes on.
+    fn until(&self, f: impl Fn(&mut App) -> bool + 'static) {
+        self.step(Step::Wait(Box::new(f), None));
     }
 
     /// Everything that was asked for happens; the window closes.
@@ -921,5 +947,152 @@ fn sorted_then_into_a_folder_and_back() {
             assert_eq!(app.model.scroll, scroll);
         });
     }
+    h.end();
+}
+
+#[test]
+fn characters_of_two_halves_are_typed() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("halves", &["a.txt", "b.txt"]);
+    // Windows sends one outside the first plane as two WM_CHARs.
+    h.text("😀");
+    h.look(|app, _| assert_eq!(app.model.query, "😀"));
+    h.key(VK_ESCAPE.0);
+    h.click(row(0));
+    h.key(0x71);
+    h.text("😀 𝄞");
+    h.key(VK_RETURN.0);
+    let dir = h.dir.clone();
+    h.look(move |app, _| {
+        assert!(dir.join("😀 𝄞.txt").is_file());
+        assert_eq!(chosen(app), ["😀 𝄞.txt"]);
+    });
+    // Found again by letters, too.
+    h.look(|app, _| app.model.options.jump = true);
+    h.text("😀");
+    h.look(|app, _| assert_eq!(chosen(app), ["😀 𝄞.txt"]));
+    h.end();
+}
+
+#[test]
+fn odd_names() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let names = [
+        "😀 smile.txt",
+        "e\u{301}cole.txt",
+        "日本語.txt",
+        "a  b.txt",
+        "x [1] (2) {3} #&;'%.txt",
+        "noext",
+        ".dotfile",
+        "a.b.c.tar.gz",
+    ];
+    let h = Hands::new("odd", &names);
+    let renamed =
+        |h: &Hands, from: &'static str, sel: &'static str, keys: &'static str, to: &'static str| {
+            h.look(move |app, win| {
+                let p = app.model.cwd.join(from);
+                app.model.select_path(&p);
+                app.start_rename(win);
+                let e = &app.model.rename.as_ref().unwrap().edit;
+                assert_eq!(&e.text[e.selection()], sel, "{from}");
+            });
+            h.text(keys);
+            h.key(VK_RETURN.0);
+            let dir = h.dir.clone();
+            h.look(move |app, _| {
+                assert!(app.model.rename.is_none(), "{from}");
+                assert!(dir.join(to).exists(), "{from} to {to}");
+            });
+        };
+    renamed(&h, "😀 smile.txt", "😀 smile", "😀😀", "😀😀.txt");
+    renamed(&h, ".dotfile", ".dotfile", "dot", "dot");
+    renamed(&h, "a.b.c.tar.gz", "a.b.c.tar", "z", "z.gz");
+    renamed(&h, "noext", "noext", "yes", "yes");
+    renamed(
+        &h,
+        "x [1] (2) {3} #&;'%.txt",
+        "x [1] (2) {3} #&;'%",
+        "[]{}()&%$#@!",
+        "[]{}()&%$#@!.txt",
+    );
+    // Backspace takes whole characters.
+    h.look(|app, win| {
+        let p = app.model.cwd.join("e\u{301}cole.txt");
+        app.model.select_path(&p);
+        app.start_rename(win);
+    });
+    h.key(VK_RIGHT.0);
+    h.key(VK_HOME.0);
+    h.key(VK_RIGHT.0);
+    h.key(VK_RIGHT.0);
+    h.key(VK_BACK.0);
+    h.key(VK_RETURN.0);
+    let dir = h.dir.clone();
+    h.look(move |_, _| assert!(dir.join("ecole.txt").is_file()));
+    // Spaces at the start are no part of a name.
+    renamed(&h, "a  b.txt", "a  b", "  c d  ", "c d  .txt");
+    // Filtered by any of them.
+    h.text("日本");
+    h.look(|app, _| assert_eq!(shown(app), ["日本語.txt"]));
+    h.end();
+}
+
+#[test]
+fn long_names() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("long", &["sub/"]);
+    // Past MAX_PATH with its folder.
+    let long = format!("{}.txt", "L".repeat(240));
+    std::fs::write(h.dir.join(&long), "x").unwrap();
+    let deep = h
+        .dir
+        .join("sub")
+        .join("M".repeat(200))
+        .join("N".repeat(200));
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("in.txt"), "x").unwrap();
+    h.look(|app, _| app.model.refresh());
+    let l = long.clone();
+    h.look(move |app, _| assert_eq!(shown(app), ["sub", l.as_str()]));
+    h.click(row(1));
+    h.key(0x71);
+    h.key(VK_RIGHT.0);
+    h.text("2");
+    h.key(VK_RETURN.0);
+    let (dir, l) = (h.dir.clone(), long.clone());
+    h.look(move |app, win| {
+        let to = format!("{}2.txt", &l[..l.len() - 4]);
+        assert!(dir.join(&to).is_file(), "renamed");
+        assert_eq!(chosen(app), [to.as_str()]);
+        // Copied here, and into the deep folder.
+        with_ops(app, win);
+        let it = vec![dir.join(&to)];
+        app.submit(
+            win,
+            files::FileOp::Copy,
+            it.clone(),
+            Some(dir.clone()),
+            true,
+        );
+        ops_done(app, win);
+        assert_eq!(shown(app).len(), 3, "{:?}", app.model.note);
+    });
+    // Into the deep one and up again.
+    let d = deep.clone();
+    h.look(move |app, win| app.navigate(win, |m| m.open_dir(d, true)));
+    h.look(|app, _| {
+        assert_eq!(shown(app), ["in.txt"], "{:?}", app.model.error);
+    });
+    h.click(row(0));
+    h.key(0x71);
+    h.text("out");
+    h.key(VK_RETURN.0);
+    let d = deep.clone();
+    h.look(move |app, _| {
+        assert!(d.join("out.txt").is_file(), "{:?}", app.model.note);
+    });
+    h.key(VK_BACK.0);
+    h.look(|app, _| assert_eq!(chosen(app), ["N".repeat(200)]));
     h.end();
 }
