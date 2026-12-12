@@ -242,6 +242,8 @@ fn fix_alpha(data: &mut [u8]) {
     }
 }
 
+pub use crate::explorerless::{DOCK_DOES, DockDoes};
+
 /// Starts an app by the parsing name from [`installed_apps`].
 pub fn open_app(parsing: &str) -> crate::Result<()> {
     open(&app_target(parsing))
@@ -294,6 +296,10 @@ pub fn opens_in_ours(target: &str) -> bool {
 /// program may ask for elevation itself. Nothing that is run or opened starts Explorer:
 /// `explorerless` says what opens instead.
 pub fn run(program: &str, args: &str) -> crate::Result<()> {
+    // What Explorer's taskbar did (the Quick Launch's Show desktop): the dock's.
+    if let Some(told) = crate::explorerless::tell_dock(program, args) {
+        return told;
+    }
     if args.is_empty() && is_document(program, &std::env::temp_dir()) {
         remember(program);
     }

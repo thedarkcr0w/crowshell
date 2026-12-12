@@ -389,9 +389,147 @@ fn explorer_folder(args: &str, ask: &Ask<'_>) -> String {
     }
 }
 
+/// What Explorer's taskbar did for the Quick Launch's "Show desktop" and "Switch between
+/// windows" (shortcuts to shell objects of its, or Windows XP's `.scf` files), which without
+/// Explorer nobody does: the dock does them, told by [`DOCK_DOES`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockDoes {
+    ShowDesktop = 1,
+    Switch = 2,
+}
+
+/// The message the dock is posted with a [`DockDoes`] for its `wparam`.
+pub const DOCK_DOES: &str = "CrowShell.Dock.Does";
+
+impl DockDoes {
+    pub fn from_wparam(w: usize) -> Option<Self> {
+        match w {
+            1 => Some(DockDoes::ShowDesktop),
+            2 => Some(DockDoes::Switch),
+            _ => None,
+        }
+    }
+
+    /// Of a shell object's name: "::{3080F90D-...}", or "shell:::{...}". (Pure; unit tested.)
+    fn of_object(name: &str) -> Option<Self> {
+        let n = name.trim().trim_matches('"').to_ascii_lowercase();
+        let n = n.strip_prefix("shell:").unwrap_or(&n);
+        match n {
+            "::{3080f90d-d7ad-11d9-bd98-0000947b0257}" => Some(DockDoes::ShowDesktop),
+            "::{3080f90e-d7ad-11d9-bd98-0000947b0257}" => Some(DockDoes::Switch),
+            _ => None,
+        }
+    }
+
+    /// Of an `.scf` file's text: "[Shell] Command=2" shows the desktop, "Command=3" switches.
+    /// (Pure; unit tested.)
+    fn of_scf(text: &str) -> Option<Self> {
+        let mut shell = false;
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('[') {
+                shell = line.eq_ignore_ascii_case("[shell]");
+            } else if shell
+                && let Some((k, v)) = line.split_once('=')
+                && k.trim().eq_ignore_ascii_case("command")
+            {
+                return match v.trim() {
+                    "2" => Some(DockDoes::ShowDesktop),
+                    "3" => Some(DockDoes::Switch),
+                    _ => None,
+                };
+            }
+        }
+        None
+    }
+}
+
+/// What the dock is to do for `program` (a shortcut, an `.scf` file or a shell object's
+/// name), when Explorer is not there to.
+fn for_dock(program: &str, args: &str) -> Option<DockDoes> {
+    if !args.trim().is_empty() {
+        return None;
+    }
+    let p = program.trim().trim_matches('"');
+    let lower = p.to_ascii_lowercase();
+    let does = if lower.ends_with(".lnk") {
+        crate::shortcut::shell_object(Path::new(p)).and_then(|o| DockDoes::of_object(&o))
+    } else if lower.ends_with(".scf") {
+        let bytes = std::fs::read(p).ok()?;
+        let text = match bytes.strip_prefix(&[0xFF, 0xFE]) {
+            Some(wide) => {
+                let (pairs, _) = wide.as_chunks::<2>();
+                let units: Vec<u16> = pairs.iter().map(|c| u16::from_le_bytes(*c)).collect();
+                String::from_utf16_lossy(&units)
+            }
+            None => String::from_utf8_lossy(&bytes).into_owned(),
+        };
+        DockDoes::of_scf(&text)
+    } else {
+        DockDoes::of_object(p)
+    };
+    does.filter(|_| crate::taskbar::primary().is_none())
+}
+
+/// Tells the dock what to do in Explorer's place, where `program` is such a thing: `None`
+/// when it is not, an error when there is no dock either.
+pub(crate) fn tell_dock(program: &str, args: &str) -> Option<crate::Result<()>> {
+    let does = for_dock(program, args)?;
+    let told = crate::Hwnd::find_by_class("CrowShell.Dock")
+        .is_some_and(|h| h.post(crate::msg::register(DOCK_DOES), does as usize, 0));
+    Some(match told {
+        true => Ok(()),
+        false => Err(crate::Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            "it is the taskbar's, and neither the dock nor Explorer runs",
+        )),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_taskbar_does_is_the_docks() {
+        let show = "::{3080F90D-D7AD-11D9-BD98-0000947B0257}";
+        assert_eq!(DockDoes::of_object(show), Some(DockDoes::ShowDesktop));
+        let switch = "shell:::{3080f90e-d7ad-11d9-bd98-0000947b0257}";
+        assert_eq!(DockDoes::of_object(switch), Some(DockDoes::Switch));
+        assert_eq!(DockDoes::of_object(r"C:\Users"), None);
+        assert_eq!(
+            DockDoes::of_object("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),
+            None
+        );
+        // Windows XP's Show Desktop.scf, and one that is no such thing.
+        let xp = "[Shell]\r\nCommand=2\r\nIconFile=explorer.exe,3\r\n[Taskbar]\r\nCommand=ToggleDesktop\r\n";
+        assert_eq!(DockDoes::of_scf(xp), Some(DockDoes::ShowDesktop));
+        assert_eq!(
+            DockDoes::of_scf("[Shell]\nCommand = 3\n"),
+            Some(DockDoes::Switch)
+        );
+        assert_eq!(DockDoes::of_scf("[Taskbar]\nCommand=2\n"), None);
+        assert_eq!(DockDoes::of_scf(""), None);
+        for d in [DockDoes::ShowDesktop, DockDoes::Switch] {
+            assert_eq!(DockDoes::from_wparam(d as usize), Some(d));
+        }
+        assert_eq!(DockDoes::from_wparam(0), None);
+    }
+
+    /// The shortcuts Windows puts in the Quick Launch folder (reads this PC, changes nothing).
+    #[test]
+    #[ignore = "reads this PC"]
+    fn quick_launch_shortcuts_are_the_docks() {
+        let _com = crate::com::init_sta();
+        let appdata = std::env::var("APPDATA").unwrap();
+        let dir = Path::new(&appdata).join(r"Microsoft\Internet Explorer\Quick Launch");
+        for (name, does) in [
+            ("Shows Desktop.lnk", DockDoes::ShowDesktop),
+            ("Window Switcher.lnk", DockDoes::Switch),
+        ] {
+            let object = crate::shortcut::shell_object(&dir.join(name));
+            assert_eq!(object.as_deref().and_then(DockDoes::of_object), Some(does));
+        }
+    }
 
     /// What would start Explorer, on a made-up disk.
     fn shown(program: &str, args: &str) -> Option<String> {
