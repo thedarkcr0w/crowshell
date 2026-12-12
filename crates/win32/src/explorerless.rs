@@ -44,6 +44,15 @@ fn find(program: &str, args: &str, ask: &Ask<'_>) -> Option<Instead> {
     {
         return Some(Instead { exe, args });
     }
+    // A page of Windows' that Explorer is told to open: "explorer.exe ms-settings:display",
+    // "explorer shell:::{26EE0668-...}" (Control Panel).
+    let told = args.trim().trim_matches('"');
+    if is_explorer(program.trim())
+        && !told.starts_with('/')
+        && let Some((exe, args)) = crate::instead::ours(told, "")
+    {
+        return Some(Instead { exe, args });
+    }
     let to = explorers(program, args, ask)?;
     // Something in the folder is to be selected.
     let item = selected(args).filter(|_| is_explorer(program.trim()) && !to.is_empty());
@@ -576,6 +585,17 @@ mod tests {
         // Not in a folder that is there.
         assert_eq!(args(r"/select,C:\gone\b.txt").as_deref(), Some(""));
         assert_eq!(args(r"C:\a").as_deref(), Some(r#""C:\a""#));
+        // Pages of Windows' that Explorer is told to open are CrowShell's, not a folder.
+        let to = |a: &str| find("explorer.exe", a, &ask).map(|i| format!("{} {}", i.exe, i.args));
+        let settings = |page: &str| Some(format!("crowshell-settings.exe {page}"));
+        assert_eq!(to("ms-settings:display"), settings("display"));
+        assert_eq!(to(r#""ms-settings:network-wifi""#), settings("wifi"));
+        assert_eq!(
+            to("shell:::{26EE0668-A00A-44D7-9371-BEB064C98683}"),
+            settings("system")
+        );
+        assert_eq!(to("ms-availablenetworks:"), settings("wifi"));
+        assert_eq!(to("").as_deref(), Some("crowshell-files.exe "));
     }
 
     #[test]
