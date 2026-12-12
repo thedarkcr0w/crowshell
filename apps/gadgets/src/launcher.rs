@@ -279,14 +279,24 @@ impl Gadget for Launcher {
     }
 
     fn click(&mut self, _cx: &mut Cx<'_>, hit: Option<u32>) {
-        let Some(p) = hit.and_then(|i| self.items.get(i as usize)) else {
+        let Some(p) = hit.and_then(|i| self.items.get(i as usize)).cloned() else {
             return;
         };
-        if std::path::Path::new(p).is_dir() {
-            return open_folder(p);
-        }
-        if let Err(e) = shell::open(p) {
-            eprintln!("{p} not opened: {e}");
+        // On a thread: an item on a share that is gone takes Windows 20 s to say so, and
+        // opening may wait for an administrator's question.
+        let opened = std::thread::Builder::new()
+            .name("launcher-open".into())
+            .spawn(move || {
+                let _com = crow_win32::com::init_sta();
+                if std::path::Path::new(&p).is_dir() {
+                    return open_folder(&p);
+                }
+                if let Err(e) = shell::open(&p) {
+                    eprintln!("{p} not opened: {e}");
+                }
+            });
+        if let Err(e) = opened {
+            eprintln!("not opened: {e}");
         }
     }
 
