@@ -594,8 +594,16 @@ impl Calc {
         let now = self.result().map(|r| r.0);
         match (what, now, self.memory) {
             ('S', Ok(v), _) => self.memory = Some(v),
-            ('+', Ok(v), m) => self.memory = Some(m.unwrap_or(Num::ZERO).add(v)),
-            ('-', Ok(v), m) => self.memory = Some(m.unwrap_or(Num::ZERO).sub(v)),
+            ('+' | '-', Ok(v), m) => {
+                let m = m.unwrap_or(Num::ZERO);
+                let sum = if what == '+' { m.add(v) } else { m.sub(v) };
+                // What is in memory stays when the sum is too large for any number.
+                if !sum.f64().is_finite() {
+                    self.below = Err("Too large");
+                    return;
+                }
+                self.memory = Some(sum);
+            }
             ('R', _, Some(m)) => {
                 let s = pretty(&m.show(16));
                 if self.fresh {
@@ -1881,6 +1889,15 @@ mod tests {
         c.clear();
         type_in(&mut c, "1/0=");
         assert_eq!(c.below, Err("Can't divide by zero"));
+        // Memory never holds what no number can be.
+        c.clear();
+        type_in(&mut c, "1E308=");
+        c.memory('S');
+        c.memory('+');
+        assert_eq!(c.below, Err("Too large"));
+        c.memory('-');
+        c.memory('-');
+        assert_eq!(c.memory.unwrap().show(16), "-1e+308");
     }
 
     #[test]
