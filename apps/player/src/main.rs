@@ -318,6 +318,8 @@ struct Player {
     rows: Vec<Rc<Song>>,
     sort: Option<(Column, bool)>,
     selected: Option<usize>,
+    /// Where the selected row was drawn, when it was seen whole: the menu key opens its menu.
+    selected_at: Option<Rect>,
     search: Field,
     searching: bool,
     queue: Vec<Rc<Song>>,
@@ -419,6 +421,7 @@ impl Player {
             rows: Vec::new(),
             sort: None,
             selected: None,
+            selected_at: None,
             search: Field::default(),
             searching: false,
             queue: Vec::new(),
@@ -2228,6 +2231,8 @@ impl Player {
             ui.plate(r, 8.0, (ROW, i), Kind::Flat(false));
             if self.selected == Some(i) {
                 ui.c.fill_round_rect(r, 8.0, SELECTED);
+                let whole = r.y >= area.y && r.bottom() <= area.bottom();
+                self.selected_at = whole.then_some(r);
             }
             let playing = now.as_ref() == Some(s);
             let color = if playing { ACCENT } else { TEXT };
@@ -2439,6 +2444,7 @@ impl Player {
             return self.draw_now(ui, area);
         }
         let area = Rect::new(area.x + 8.0, area.y + 8.0, area.w - 14.0, area.h - 8.0);
+        self.selected_at = None;
         self.scroll = self.scroll.clamp(0.0, (self.tall - area.h).max(0.0));
         let y = area.y - self.scroll;
         let mut tall = 0.0;
@@ -2862,6 +2868,12 @@ impl Player {
 impl App for Player {
     fn keeps_place(&self) -> bool {
         self.small.is_none()
+    }
+
+    /// The selected song's menu.
+    fn menu_at(&self) -> Option<(f32, f32)> {
+        let r = self.selected_at.filter(|_| self.small.is_none())?;
+        Some((r.x + 60.0, r.y + r.h / 2.0))
     }
 
     fn draw(&mut self, ui: &mut Ui<'_, '_>) {
@@ -3480,5 +3492,34 @@ mod tests {
         p.go_back();
         assert_eq!(p.view, View::Songs);
         assert_eq!(minutes(3725.0), "1:02:05");
+    }
+
+    #[test]
+    fn the_menu_key_opens_the_selected_songs_menu() {
+        let _com = crow_win32::com::init_sta();
+        let r = Renderer::new().unwrap();
+        let mut p = player(0);
+        demo(&mut p);
+        p.go(View::Songs);
+        let out = std::env::temp_dir().join("crowshell-player-menu-key.png");
+        let out = out.to_string_lossy().into_owned();
+        let mut asked = Vec::new();
+        app::snapshot(&out, SIZE, &r, &mut p, |d| {
+            // Nothing selected: nothing opens.
+            asked.push(d.menu_key().map(|m| m.len()));
+            d.app.selected = Some(2);
+            let _ = d.draw();
+            asked.push(d.menu_key().map(|m| m.len()));
+            // Scrolled out of sight: not either.
+            d.app.selected = Some(70);
+            let _ = d.draw();
+            asked.push(d.menu_key().map(|m| m.len()));
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(asked[0], None);
+        assert!(asked[1].is_some_and(|n| n > 3), "{asked:?}");
+        assert_eq!(asked[2], None);
+        assert!(matches!(p.target, Some(Target::Song(_))));
     }
 }
