@@ -170,6 +170,33 @@ fn into_a_folder_and_back() {
 }
 
 #[test]
+fn backspace_goes_up_or_back() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("backspace", &["a/", "b/", "b/x/"]);
+    let dir = h.dir.clone();
+    h.double_click(row(1));
+    h.double_click(row(0));
+    // Alt+Up, then Backspace: back to where Alt+Up came from.
+    h.win().post(WM_SYSKEYDOWN, VK_UP.0 as usize, 0);
+    let b = dir.join("b");
+    h.look(move |app, _| {
+        assert_eq!(app.model.cwd, b);
+        app.model.options.back_key = true;
+    });
+    h.key(VK_BACK.0);
+    let x = dir.join("b").join("x");
+    h.look(move |app, _| {
+        assert_eq!(app.model.cwd, x);
+        app.model.options.back_key = false;
+    });
+    // As in XP: up.
+    h.key(VK_BACK.0);
+    let b = dir.join("b");
+    h.look(move |app, _| assert_eq!(app.model.cwd, b));
+    h.end();
+}
+
+#[test]
 fn a_box_with_the_mouse() {
     let _com = crow_win32::com::init_ole().unwrap();
     let h = Hands::new("box", &["a.txt", "b.txt", "c.txt", "d.txt"]);

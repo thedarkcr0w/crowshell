@@ -135,6 +135,8 @@ pub struct Options {
     pub own_views: bool,
     /// Shortcuts have Windows' small arrow in lists.
     pub arrows: bool,
+    /// Backspace goes to the folder before (Windows 7 and later), not up (XP).
+    pub back_key: bool,
     /// The preview pane is open.
     pub preview: bool,
     /// Columns of other widths than they begin with.
@@ -161,6 +163,7 @@ impl Default for Options {
             colored: false,
             own_views: false,
             arrows: false,
+            back_key: false,
             preview: false,
             widths: Vec::new(),
         }
@@ -168,7 +171,7 @@ impl Default for Options {
 }
 
 /// The switches: what each says, and more about it.
-pub const SWITCHES: [(&str, &str); 14] = [
+pub const SWITCHES: [(&str, &str); 15] = [
     (
         "Folders first",
         "Folders come before files, however they are sorted.",
@@ -222,6 +225,10 @@ pub const SWITCHES: [(&str, &str); 14] = [
         "Arrow on shortcuts",
         "The small arrow that Windows draws on their icons.",
     ),
+    (
+        "Backspace goes back",
+        "To the folder before, as in Windows 7 and later. Otherwise up, as in XP (Alt+Up too).",
+    ),
 ];
 
 impl Options {
@@ -241,6 +248,7 @@ impl Options {
             11 => &mut self.colored,
             12 => &mut self.own_views,
             13 => &mut self.arrows,
+            14 => &mut self.back_key,
             _ => return None,
         })
     }

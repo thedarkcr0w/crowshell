@@ -7298,7 +7298,11 @@ impl WindowHandler for App {
                 } else if k == VK_RETURN.0 {
                     self.open_selected(win);
                 } else if k == VK_BACK.0 && self.model.query.is_empty() {
-                    self.navigate(win, Model::go_up);
+                    // Up, as in XP; back, as in Windows 7 and later, by choice.
+                    match self.model.options.back_key {
+                        true => self.navigate(win, Model::go_back),
+                        false => self.navigate(win, Model::go_up),
+                    }
                 } else if k == VK_F5.0 {
                     self.look_at_bin(win);
                     self.draw_afresh();
