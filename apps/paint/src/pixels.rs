@@ -191,6 +191,17 @@ pub fn replace(data: &mut [u8], from: Px, to: Option<Px>) {
     }
 }
 
+/// Laid over a color: what could be seen through shows it, and nothing can be any more.
+pub fn over(data: &mut [u8], under: Px) {
+    for q in data.as_chunks_mut::<4>().0 {
+        let rest = u16::from(255 - q[3]);
+        for i in 0..4 {
+            let v = u16::from(q[i]) + (u16::from(under[i]) * rest + 127) / 255;
+            q[i] = v.min(255) as u8;
+        }
+    }
+}
+
 fn mirrored_along(p: &Pixels) -> Pixels {
     let (w, h) = (p.width as usize, p.height as usize);
     let src = p.data.as_chunks::<4>().0;
@@ -381,6 +392,10 @@ mod tests {
         let mut d = [250, 250, 250, 255];
         replace(&mut d, W, Some(R));
         assert_eq!(d, [0, 0, 250, 255]);
+        // Over red: nothing shows red, half shows half of it, what is solid stays.
+        let mut d = [0, 0, 0, 0, 64, 64, 64, 128, 1, 2, 3, 255];
+        over(&mut d, R);
+        assert_eq!(d, [0, 0, 255, 255, 64, 64, 191, 255, 1, 2, 3, 255]);
     }
 
     #[test]

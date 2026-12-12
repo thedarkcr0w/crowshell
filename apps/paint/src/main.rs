@@ -6,13 +6,15 @@
 //! until one clicks elsewhere (or presses Enter; Esc takes it back).
 //!
 //! Keys: P pencil, B brush, I pen, M marker, Y spray, F fill, T text, E eraser, K pick a color,
-//! S select, L line, R rectangle, O ellipse; [ and ] the size, X swaps the colors; Ctrl+Z/Y,
-//! X/C/V/A, N/O/S, Shift+S; Ctrl+wheel, Ctrl+plus and minus (or Page Up and Down) zoom, Ctrl+1
+//! S select (rectangular or free-form: the arrow on its button), L line, R rectangle,
+//! O ellipse; [ and ] the size, X swaps the colors; Ctrl+Z/Y, X/C/V/A, N/O/S, Shift+S; Ctrl+wheel, Ctrl+plus and minus (or Page Up and Down) zoom, Ctrl+1
 //! 100 %, Ctrl+0 all of it; Space or the middle button and the mouse move the picture about;
 //! Ctrl+R turns it, Ctrl+W resizes, Ctrl+Shift+X crops, Ctrl+Shift+I inverts the colors.
 //! A curve is a line that is then pulled at twice; a polygon has a corner for each click, until
 //! one clicks on the first or twice. Shift while drawing: straight lines, squares and circles. Ctrl while a selection is dragged
-//! leaves a copy where it was.
+//! leaves a copy where it was. A free-form selection is what its outline goes round (the
+//! nonzero rule: a place gone round twice is in); copied or cropped, it is its rectangle with
+//! the second color around the shape, as in Windows' Paint.
 //!
 //! ```text
 //! crowshell-paint [picture]
@@ -25,6 +27,7 @@
 #[macro_use]
 extern crate crow_win32;
 
+mod lasso;
 mod pixels;
 mod shapes;
 
@@ -46,6 +49,7 @@ use crow_win32::cursor::Cursor;
 use crow_win32::msg::*;
 use crow_win32::{PxRect, console, dpi};
 
+use lasso::Lasso;
 use pixels::{Turn, ink};
 use shapes::{Look, Path as Drawn, Shape};
 
@@ -86,6 +90,8 @@ const LOOK: u16 = 20;
 const FONT: u16 = 21;
 /// To the rest of the ribbon, where there is no room for all of it.
 const RIBBON: u16 = 22;
+/// The arrow on the Select tool: rectangular or free-form, and what is done to a selection.
+const SELECT_AS: Id = (23, 0);
 
 // Commands: buttons and menu entries.
 const C_NEW: usize = 1;
@@ -111,6 +117,9 @@ const C_REPLACE: usize = 25;
 const C_NOTHING: usize = 26;
 /// All but what is selected, as Windows 7's Paint's "Invert selection".
 const C_INVERT_SEL: usize = 27;
+/// The Select tool's shapes, as Windows' Paint has them.
+const C_RECT_SEL: usize = 28;
+const C_FREE_SEL: usize = 29;
 const C_TURN: usize = 30;
 const C_FONT: usize = 50;
 const C_RECENT: usize = 100;
@@ -307,6 +316,9 @@ enum What {
         cut: bool,
         /// As it was before the second color was made see-through in it.
         solid: Option<Pixels>,
+        /// A free-form selection's outline, in parts of the rectangle's width and height;
+        /// outside it the pixels are see-through.
+        outline: Option<Vec<(f32, f32)>>,
     },
     Shape(Shape, Look),
     /// A curve or a polygon.
@@ -454,6 +466,8 @@ enum Drag {
     /// Pulling at the last point of a curve or polygon.
     Bend,
     Select((f32, f32)),
+    /// A free-form selection's outline is drawn ([`Paint::drawing`]).
+    Lasso,
     Move {
         from: (f32, f32),
         a: (f32, f32),
@@ -558,6 +572,14 @@ struct Paint {
     /// The selection was turned inside out: all of the picture but this part of it is
     /// selected, as long as it is still [`Paint::sel`] ([`Paint::hole`]).
     inverted: Option<PxRect>,
+    /// The Select tool selects what is drawn round, not a rectangle.
+    free: bool,
+    /// The free-form selection, as long as [`Paint::sel`] is its rectangle ([`Paint::lasso`]).
+    lasso: Option<Lasso>,
+    /// The outline of a free-form selection being drawn, in pixels of the picture.
+    drawing: Vec<(f32, f32)>,
+    /// The arrow on the Select tool.
+    chevron: Rect,
     drag: Drag,
     over: Over,
     focus: usize,
@@ -727,6 +749,10 @@ impl Paint {
             float: None,
             sel: None,
             inverted: None,
+            free: false,
+            lasso: None,
+            drawing: Vec::new(),
+            chevron: Rect::default(),
             drag: Drag::None,
             over: Over::None,
             focus: 0,
@@ -1054,12 +1080,23 @@ impl Paint {
     /// Cuts the selection out of the picture, to be moved about.
     fn lift(&mut self, r: &Renderer) {
         let Some(s) = self.sel.take() else { return };
+        // Free-form: only what is inside, and around it nothing.
+        let lasso = self.lasso.take().filter(|l| l.at == s);
         let s = self.img.within(s);
-        let p = self.img.read(s);
+        let mut p = self.img.read(s);
+        if let Some(l) = &lasso {
+            l.outside_to(&mut p, [0; 4]);
+        }
         let Ok(raster) = r.raster_from(&p) else {
             return;
         };
-        self.clear_part(s);
+        match &lasso {
+            Some(l) => {
+                let px = ink(self.colors[1]);
+                self.each_inside(l, |p| *p = px, true);
+            }
+            None => self.clear_part(s),
+        }
         self.float = Some(Float {
             a: (s.left as f32, s.top as f32),
             b: (s.right as f32, s.bottom as f32),
@@ -1067,9 +1104,63 @@ impl Paint {
                 raster,
                 cut: true,
                 solid: None,
+                outline: lasso.map(|l| l.unit()),
             },
         });
         self.look_through(r);
+    }
+
+    /// The free-form selection, while it is what is selected.
+    fn lasso(&self) -> Option<&Lasso> {
+        self.lasso
+            .as_ref()
+            .filter(|l| self.sel == Some(l.at) && self.float.is_none())
+    }
+
+    /// What floats was a free-form selection.
+    fn free_float(&self) -> bool {
+        matches!(
+            &self.float,
+            Some(Float {
+                kind: What::Pixels {
+                    outline: Some(_),
+                    ..
+                },
+                ..
+            })
+        )
+    }
+
+    /// Changes the pixels inside a free-form selection, as one step that can be taken back
+    /// (`always`: also when nothing changed, as lifting it needs).
+    fn each_inside(&mut self, l: &Lasso, mut f: impl FnMut(&mut [u8; 4]), always: bool) {
+        let s = l.at;
+        let before = self.img.read(s);
+        let w = s.width() as usize;
+        self.img.rows(s, |y, row| {
+            let inside = l.inside.get(y * w..(y + 1) * w).unwrap_or_default();
+            for (p, i) in row.as_chunks_mut::<4>().0.iter_mut().zip(inside) {
+                if *i {
+                    f(p);
+                }
+            }
+        });
+        if always || self.img.read(s).data != before.data {
+            self.push(Step::patch(s, before.data), false);
+        }
+    }
+
+    /// Does something to the free-form selection, if there is one.
+    fn with_lasso(&mut self, f: impl FnOnce(&mut Self, &Lasso)) -> bool {
+        let l = self.lasso.take();
+        let held = l
+            .as_ref()
+            .filter(|l| self.sel == Some(l.at) && self.float.is_none());
+        let done = held.map(|l| f(self, l)).is_some();
+        if self.lasso.is_none() {
+            self.lasso = l;
+        }
+        done
     }
 
     /// What floats is see-through where it is of the second color, or all of it solid again.
@@ -1109,6 +1200,13 @@ impl Paint {
             let to = (!with_nothing).then_some(b);
             let from = if with_nothing { b } else { a };
             return self.outside(hole, |p| pixels::replace(&mut p[..], from, to));
+        }
+        let free = |me: &mut Self, l: &Lasso| match with_nothing {
+            true => me.each_inside(l, |p| pixels::replace(&mut p[..], b, None), false),
+            false => me.each_inside(l, |p| pixels::replace(&mut p[..], a, Some(b)), false),
+        };
+        if self.with_lasso(free) {
+            return;
         }
         let s = self.img.within(self.sel.unwrap_or(self.img.area()));
         let before = self.img.read(s);
@@ -1150,6 +1248,7 @@ impl Paint {
                 raster,
                 cut: false,
                 solid: None,
+                outline: None,
             },
         });
         self.look_through(r);
@@ -1166,7 +1265,14 @@ impl Paint {
                 }),
                 _,
             ) => raster.read(raster.area()),
-            (_, Some(s)) => self.img.read(s),
+            (_, Some(s)) => {
+                let mut p = self.img.read(s);
+                // Around a free-form selection, the second color.
+                if let Some(l) = self.lasso() {
+                    l.outside_to(&mut p, ink(self.colors[1]));
+                }
+                p
+            }
             _ => self.img.read(self.img.area()),
         }
     }
@@ -1174,10 +1280,17 @@ impl Paint {
     fn copy(&mut self, cx: &Cx<'_>) -> bool {
         let Some(win) = cx.win else { return false };
         let mut p = self.chosen();
+        let second = ink(self.colors[1]);
         if let Some(h) = self.hole() {
             // All of it, with the second color where the hole is.
             p = self.img.read(self.img.area());
-            pixels::fill_rect(&mut p, h, ink(self.colors[1]));
+            match self.lasso() {
+                Some(l) => l.inside_to(&mut p, second),
+                None => pixels::fill_rect(&mut p, h, second),
+            }
+        } else if self.free_float() {
+            // As Windows' Paint: the rectangle, with the second color around the shape.
+            pixels::over(&mut p.data, second);
         }
         // A picture on the clipboard cannot be seen through.
         for q in p.data.as_chunks_mut::<4>().0 {
@@ -1208,6 +1321,11 @@ impl Paint {
             (self.sel, self.inverted) = (None, None);
         } else if let Some(f) = self.float.take() {
             drop(f); // where it was cut from stays empty
+        } else if self.with_lasso(|me, l| {
+            let px = ink(me.colors[1]);
+            me.each_inside(l, |p| *p = px, false);
+        }) {
+            self.sel = None;
         } else if let Some(s) = self.sel.take() {
             self.clear_part(self.img.within(s));
         }
@@ -1218,10 +1336,19 @@ impl Paint {
         if let Some(Float {
             a,
             b,
-            kind: What::Pixels { raster, solid, .. },
+            kind:
+                What::Pixels {
+                    raster,
+                    solid,
+                    outline,
+                    ..
+                },
         }) = &mut self.float
         {
             *solid = None;
+            if let Some(o) = outline {
+                *o = lasso::turned(o, t);
+            }
             let p = pixels::turned(&raster.read(raster.area()), t);
             if let Ok(i) = r.raster_from(&p) {
                 let (w, h) = ((a.0 - b.0).abs(), (a.1 - b.1).abs());
@@ -1252,12 +1379,17 @@ impl Paint {
                 ..
             })
         ) {
-            let p = self.chosen();
+            let mut p = self.chosen();
+            if self.free_float() {
+                pixels::over(&mut p.data, ink(self.colors[1]));
+            }
             self.settle(r);
             return self.become_(r, &p);
         }
-        if let Some(s) = self.sel.take() {
-            let p = self.img.read(s);
+        if self.sel.is_some() {
+            // A free-form selection's rectangle, with the second color around it.
+            let p = self.chosen();
+            self.sel = None;
             if p.width > 0 && p.height > 0 {
                 self.become_(r, &p);
             }
@@ -1273,6 +1405,9 @@ impl Paint {
         };
         if let Some(hole) = self.hole() {
             return self.outside(hole, opposite);
+        }
+        if self.with_lasso(|me, l| me.each_inside(l, opposite, false)) {
+            return;
         }
         let s = self.sel.unwrap_or(self.img.area());
         let s = self.img.within(s);
@@ -1301,9 +1436,20 @@ impl Paint {
         }
         if let Some(f) = &self.float {
             let b = f.rect();
+            let outline = match &f.kind {
+                What::Pixels {
+                    outline: Some(o), ..
+                } => Some(o.clone()),
+                _ => None,
+            };
             let at = self.img.within(rect(b.x, b.y, b.right(), b.bottom()));
             self.settle(cx.r);
             self.sel = (at.width() > 0 && at.height() > 0).then_some(at);
+            // A free-form one where it was put down.
+            self.lasso = outline.and_then(|o| Lasso::placed(&o, b, self.img.size()));
+            if let Some(l) = &self.lasso {
+                self.sel = Some(l.at);
+            }
         }
         match self.sel {
             Some(s) => {
@@ -1318,15 +1464,23 @@ impl Paint {
     fn outside(&mut self, hole: PxRect, mut f: impl FnMut(&mut [u8; 4])) {
         let all = self.img.area();
         let before = self.img.read(all);
+        // A free-form hole is its shape.
+        let lasso = self.lasso.take();
+        let shape = lasso.as_ref().filter(|l| l.at == hole);
         self.img.rows(all, |y, row| {
             let y = y as i32 + all.top;
             let inside = (hole.top..hole.bottom).contains(&y);
             for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                if !(inside && (hole.left..hole.right).contains(&(x as i32 + all.left))) {
+                let x = x as i32 + all.left;
+                let held = inside
+                    && (hole.left..hole.right).contains(&x)
+                    && shape.is_none_or(|l| l.contains(x, y));
+                if !held {
                     f(p);
                 }
             }
         });
+        self.lasso = lasso;
         if self.img.read(all).data != before.data {
             self.push(Step::patch(all, before.data), false);
         }
@@ -1905,7 +2059,7 @@ impl Paint {
                 self.settle(cx.r);
                 self.tool = Tool::Select;
                 self.sel = Some(self.img.area());
-                self.inverted = None;
+                (self.inverted, self.lasso) = (None, None);
             }
             C_CROP => {
                 if self.sel.is_none() && self.float.is_none() {
@@ -1937,6 +2091,10 @@ impl Paint {
             C_ROTATE => self.turn(cx.r, Turn::Right),
             C_INVERT => self.invert(),
             C_INVERT_SEL => self.invert_selection(cx),
+            C_RECT_SEL | C_FREE_SEL => {
+                self.set_tool(cx.r, Tool::Select);
+                self.free = c == C_FREE_SEL;
+            }
             C_REPLACE => self.replace(cx.r, false),
             C_NOTHING => self.replace(cx.r, true),
             C_SEE => {
@@ -2143,12 +2301,14 @@ impl Paint {
         let Some(Float {
             a,
             b,
-            kind: What::Pixels { raster, .. },
+            kind: What::Pixels {
+                raster, outline, ..
+            },
         }) = &self.float
         else {
             return;
         };
-        let (a, b) = (*a, *b);
+        let (a, b, outline) = (*a, *b, outline.clone());
         let Ok(raster) = r.raster_from(&raster.read(raster.area())) else {
             return;
         };
@@ -2160,6 +2320,7 @@ impl Paint {
                 raster,
                 cut: false,
                 solid: None,
+                outline,
             },
         });
     }
@@ -2234,6 +2395,10 @@ impl Paint {
                             b: f.b,
                         };
                     }
+                } else if self.free {
+                    self.sel = None;
+                    self.drawing = vec![p];
+                    self.drag = Drag::Lasso;
                 } else {
                     self.sel = None;
                     self.drag = Drag::Select(p);
@@ -2324,6 +2489,25 @@ impl Paint {
         }
     }
 
+    /// The outline of a free-form selection was let go: what it holds is selected. A click,
+    /// or an outline that holds no pixel, selects nothing.
+    fn lassoed(&mut self) {
+        let points = std::mem::take(&mut self.drawing);
+        let (mut lo, mut hi) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
+        for p in &points {
+            (lo, hi) = (
+                (lo.0.min(p.0), lo.1.min(p.1)),
+                (hi.0.max(p.0), hi.1.max(p.1)),
+            );
+        }
+        let span = (hi.0 - lo.0).max(hi.1 - lo.1) * self.scale();
+        let l = (span > 3.0)
+            .then(|| Lasso::new(&points, self.img.size()))
+            .flatten();
+        self.sel = l.as_ref().map(|l| l.at);
+        (self.lasso, self.inverted) = (l, None);
+    }
+
     fn place_caret(&mut self, cx: &Cx<'_>, x: f32, y: f32, select: bool) {
         let p = self.to_picture(x, y);
         let Some(f) = &mut self.float else { return };
@@ -2388,7 +2572,15 @@ impl Paint {
                     && s.height() > 0
                     && (p.0 - from.0).abs().max((p.1 - from.1).abs()) * self.scale() > 3.0;
                 self.sel = some.then_some(s);
-                self.inverted = None;
+                (self.inverted, self.lasso) = (None, None);
+            }
+            Drag::Lasso => {
+                // A point for each pixel of the screen it went; nothing else until it is let go.
+                let k = self.scale();
+                let far = |l: &(f32, f32)| (p.0 - l.0).abs().max((p.1 - l.1).abs()) * k >= 1.0;
+                if self.drawing.last().is_none_or(far) {
+                    self.drawing.push(p);
+                }
             }
             Drag::Move { from, a, b } => {
                 if let Some(f) = &mut self.float {
@@ -2494,6 +2686,7 @@ impl Paint {
                 }
             }
             Drag::Bend => self.drawn_on(),
+            Drag::Lasso => self.lassoed(),
             Drag::Make(_) => {
                 if let Some(f) = &self.float {
                     let at = f.rect();
@@ -2673,11 +2866,20 @@ impl Paint {
                     Some(Float {
                         a,
                         b,
-                        kind: What::Pixels { raster, solid, .. },
+                        kind:
+                            What::Pixels {
+                                raster,
+                                solid,
+                                outline,
+                                ..
+                            },
                     }),
                     Ok(i),
                 ) = (&mut self.float, r.raster_from(&p))
                 {
+                    if let Some(o) = outline.as_mut().filter(|_| across != 0.0 || down != 0.0) {
+                        *o = lasso::slanted(o, (w, h), across, down);
+                    }
                     let (x, y) = (a.0.min(b.0), a.1.min(b.1));
                     *a = (x, y);
                     *b = (x + p.width as f32, y + p.height as f32);
@@ -2848,7 +3050,43 @@ impl Paint {
                 33.0,
             );
             let on = self.tool == t;
-            ui.icon(r, glyph, (TOOL, i), Kind::Flat(on));
+            let free = t == Tool::Select && self.free;
+            ui.icon(r, if free { ' ' } else { glyph }, (TOOL, i), Kind::Flat(on));
+            if free {
+                // A dotted loop: free-form selection.
+                let (cx, cy) = (r.x + r.w / 2.0 - 1.5, r.y + r.h / 2.0 - 1.0);
+                let v: Vec<_> = (0..28)
+                    .map(|k| {
+                        let a = k as f32 / 28.0 * std::f32::consts::TAU;
+                        let d = 1.0 + 0.18 * (2.0 * a).sin() + 0.08 * (3.0 * a).cos();
+                        (cx + a.cos() * 8.5 * d, cy + a.sin() * 6.5 * d)
+                    })
+                    .collect();
+                let pen = Pen {
+                    width: 1.3,
+                    closed: true,
+                    dash: Some((2.6, 2.0)),
+                    ..Pen::default()
+                };
+                ui.c.stroke(&v, TEXT, pen);
+            }
+            if t == Tool::Select {
+                // The arrow to the shapes and what is done to a selection, as in Windows' Paint.
+                let c = Rect::new(r.right() - 11.0, r.bottom() - 13.0, 11.0, 13.0);
+                self.chevron = c;
+                let hot = ui.hot(SELECT_AS);
+                if hot {
+                    ui.c.fill_round_rect(c, 3.0, Color::rgba(255, 255, 255, 0.14));
+                }
+                let (mx, my) = (c.x + c.w / 2.0, c.y + c.h / 2.0);
+                let v = [(mx - 3.0, my - 1.5), (mx, my + 1.5), (mx + 3.0, my - 1.5)];
+                let pen = Pen {
+                    width: 1.2,
+                    ..Pen::default()
+                };
+                ui.c.stroke(&v, if hot { TEXT } else { MUTED }, pen);
+                ui.hit(c, SELECT_AS);
+            }
             if t == Tool::Spray {
                 let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
                 for k in 0..13 {
@@ -3001,7 +3239,14 @@ impl Paint {
                     s.height() as f32,
                 );
                 let r = self.window_rect(r);
-                ants(ui, r);
+                match self.lasso() {
+                    Some(l) => {
+                        frame(ui, r);
+                        let v: Vec<_> = l.points.iter().map(|p| self.to_window(*p)).collect();
+                        ants_along(ui, &v, true);
+                    }
+                    None => ants(ui, r),
+                }
                 // Inside out: around all of it too, and nothing to pull at.
                 let grips = match self.hole() {
                     Some(_) => {
@@ -3015,6 +3260,10 @@ impl Paint {
                 for (i, (x, y)) in grips.into_iter().enumerate() {
                     grip(ui, x, y, (GRIP, 200 + i));
                 }
+            }
+            if self.drag == Drag::Lasso {
+                let v: Vec<_> = self.drawing.iter().map(|p| self.to_window(*p)).collect();
+                ants_along(ui, &v, false);
             }
             self.draw_float(ui);
             self.draw_pointer(ui);
@@ -3099,8 +3348,20 @@ impl Paint {
         if matches!(self.drag, Drag::Make(_)) || f.unfinished() {
             return;
         }
-        if !matches!(f.kind, What::Shape(Shape::Line, _)) {
-            ants(ui, at);
+        match &f.kind {
+            What::Shape(Shape::Line, _) => {}
+            What::Pixels {
+                outline: Some(o), ..
+            } => {
+                // The shape, where it is now, and the rectangle it is resized by.
+                frame(ui, at);
+                let v: Vec<_> = o
+                    .iter()
+                    .map(|(u, v)| (at.x + u * at.w, at.y + v * at.h))
+                    .collect();
+                ui.clip(at.inset(-1.0, -1.0), |ui| ants_along(ui, &v, true));
+            }
+            _ => ants(ui, at),
         }
         for (i, (p, _)) in f.grips().into_iter().enumerate() {
             let (x, y) = self.to_window(p);
@@ -3401,6 +3662,41 @@ impl Paint {
                 self.command(cx, c);
             }
             (TOOL, i) => self.set_tool(cx.r, Tool::ALL[i].0),
+            SELECT_AS => {
+                let rich = |id, glyph, label: &str, checked, enabled| Entry::Rich {
+                    id,
+                    glyph,
+                    picture: None,
+                    label: label.into(),
+                    checked,
+                    enabled,
+                };
+                let some = self.sel.is_some() || self.floats();
+                let inverted = self.hole().is_some();
+                let v = vec![
+                    rich(C_RECT_SEL, ' ', "Rectangular selection", !self.free, true),
+                    rich(C_FREE_SEL, ' ', "Free-form selection", self.free, true),
+                    Entry::Separator,
+                    item(C_ALL, '\u{E8B3}', "Select all\tCtrl+A"),
+                    rich(
+                        C_INVERT_SEL,
+                        '\u{E8B2}',
+                        "Invert selection",
+                        inverted,
+                        some || inverted,
+                    ),
+                    rich(C_DELETE, '\u{E74D}', "Delete\tDel", false, some),
+                    rich(
+                        C_SEE,
+                        ' ',
+                        "See-through where it is of the second color",
+                        self.see_through,
+                        true,
+                    ),
+                ];
+                let at = self.chevron;
+                return cx.menu(v, (at.right() - 33.0, at.bottom() + 2.0));
+            }
             (SHAPE, i) => {
                 self.set_tool(cx.r, Tool::Shape);
                 self.shape = Shape::ALL[i];
@@ -3603,6 +3899,10 @@ impl Paint {
                     }
                     self.drag = Drag::None;
                     cx.stop(T_SPRAY);
+                } else if self.drag == Drag::Lasso {
+                    // The outline being drawn goes.
+                    self.drag = Drag::None;
+                    self.drawing.clear();
                 } else if self.float.is_some() {
                     self.drop_float(cx.r);
                 } else {
@@ -3926,17 +4226,31 @@ fn ants(ui: &mut Ui<'_, '_>, r: Rect) {
         (r.right(), r.bottom()),
         (r.x, r.bottom()),
     ];
+    ants_along(ui, &v, true);
+}
+
+/// The same along any line: a free-form selection's.
+fn ants_along(ui: &mut Ui<'_, '_>, v: &[(f32, f32)], closed: bool) {
+    if v.len() < 2 {
+        return;
+    }
     let pen = Pen {
         width: 1.0,
-        closed: true,
+        closed,
         ..Pen::default()
     };
-    ui.c.stroke(&v, Color::rgba(255, 255, 255, 0.9), pen);
+    ui.c.stroke(v, Color::rgba(255, 255, 255, 0.9), pen);
     let dash = Pen {
         dash: Some((4.0, 4.0)),
         ..pen
     };
-    ui.c.stroke(&v, Color::rgba(20, 110, 230, 1.0), dash);
+    ui.c.stroke(v, Color::rgba(20, 110, 230, 1.0), dash);
+}
+
+/// The rectangle around a free-form selection, faint, for its grips.
+fn frame(ui: &mut Ui<'_, '_>, r: Rect) {
+    let c = Color::rgba(20, 110, 230, 0.45);
+    ui.c.stroke_round_rect(r.inset(-0.5, -0.5), 0.0, c, 1.0);
 }
 
 fn eight(r: Rect) -> [(f32, f32); 8] {
