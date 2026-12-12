@@ -150,6 +150,21 @@ fn orientation_in(tiff: &[u8]) -> Option<(usize, u16)> {
     })
 }
 
+/// The Orientation tag's value where it is of another type than SHORT (a LONG, as some
+/// programs write it), which can't be changed in place.
+fn other_orientation(tiff: &[u8]) -> Option<u16> {
+    let (order, at, n) = first_directory(tiff)?;
+    (0..n).map(|k| at + 2 + 12 * k).find_map(|e| {
+        let ours = order.u16(tiff, e)? == ORIENTATION
+            && order.u16(tiff, e + 2)? == 4
+            && order.u32(tiff, e + 4)? == 1;
+        if !ours {
+            return None;
+        }
+        u16::try_from(order.u32(tiff, e + 8)?).ok()
+    })
+}
+
 /// The block with its first directory again at its end, with an Orientation tag in it, or
 /// `None` if it can't be read.
 fn with_orientation(tiff: &[u8], v: u16) -> Option<Vec<u8>> {
@@ -165,16 +180,17 @@ fn with_orientation(tiff: &[u8], v: u16) -> Option<Vec<u8>> {
     ours[2..4].copy_from_slice(&order.put16(SHORT));
     ours[4..8].copy_from_slice(&order.put32(1));
     ours[8..10].copy_from_slice(&order.put16(v));
-    // In the order of their tags.
-    let before = (0..n)
-        .take_while(|&k| order.u16(entry(k), 0).is_some_and(|t| t < ORIENTATION))
-        .count();
-    out.extend_from_slice(&order.put16(u16::try_from(n + 1).ok()?));
-    for k in 0..before {
+    // In the order of their tags, in place of one that is there of another type (a LONG, or
+    // more than one value), which can't be changed where it is: a tag is there only once.
+    let tag = |k: usize| order.u16(entry(k), 0).unwrap_or(0);
+    let others: Vec<usize> = (0..n).filter(|&k| tag(k) != ORIENTATION).collect();
+    let before = others.iter().take_while(|&&k| tag(k) < ORIENTATION).count();
+    out.extend_from_slice(&order.put16(u16::try_from(others.len() + 1).ok()?));
+    for &k in &others[..before] {
         out.extend_from_slice(entry(k));
     }
     out.extend_from_slice(&ours);
-    for k in before..n {
+    for &k in &others[before..] {
         out.extend_from_slice(entry(k));
     }
     let next = &tiff[at + 2 + 12 * n..at + 6 + 12 * n];
@@ -225,8 +241,12 @@ pub fn turn(b: &[u8], turns: u8) -> Result<Vec<u8>, Cannot> {
         .and_then(|t| orientation_in(&b[t.clone()]).map(|(at, v)| (t.start + at, v)));
     let in_xmp =
         xmp.and_then(|s| xmp_orientation(&b[s.data.clone()]).map(|(at, v)| (s.data.start + at, v)));
+    let in_long = tiff.clone().and_then(|t| other_orientation(&b[t]));
     // What Windows reads: EXIF first.
-    let now = in_exif.or(in_xmp).map_or(1, |(_, v)| v);
+    let now = (in_exif.map(|(_, v)| v))
+        .or(in_long)
+        .or(in_xmp.map(|(_, v)| v))
+        .unwrap_or(1);
     let new = turned(now, turns);
     let mut out = b.to_vec();
     if let Some((at, _)) = in_xmp {
@@ -407,6 +427,32 @@ mod tests {
         let text = order.u32(tiff, at + 2 + 8).unwrap() as usize;
         assert_eq!(&tiff[text..text + 5], b"Crow!");
         assert_eq!(order.u16(tiff, at + 2 + 12), Some(ORIENTATION));
+    }
+
+    /// An Orientation of another type (a LONG, as some programs write it) is replaced, not
+    /// joined by a second one.
+    #[test]
+    fn a_long_orientation_is_replaced() {
+        let mut t = b"II\x2A\0\x08\0\0\0".to_vec();
+        t.extend_from_slice(&2u16.to_le_bytes());
+        for (tag, kind, v) in [(0x0100u16, 4u16, 640u32), (ORIENTATION, 4, 6)] {
+            t.extend_from_slice(&tag.to_le_bytes());
+            t.extend_from_slice(&kind.to_le_bytes());
+            t.extend_from_slice(&1u32.to_le_bytes());
+            t.extend_from_slice(&v.to_le_bytes());
+        }
+        t.extend_from_slice(&0u32.to_le_bytes());
+        let b = jpeg(&[(APP1, &[EXIF, &t].concat())]);
+        let out = turn(&b, 1).unwrap();
+        assert_eq!(exif_of(&out), 3);
+        let s = segments(&out).unwrap()[0].clone();
+        let tiff = &out[s.data.start + 6..s.data.end];
+        let (order, at, n) = first_directory(tiff).unwrap();
+        let tags: Vec<u16> = (0..n)
+            .map(|k| order.u16(tiff, at + 2 + 12 * k).unwrap())
+            .collect();
+        assert_eq!(tags, [0x0100, ORIENTATION]);
+        assert_eq!(scan(&out), scan(&b));
     }
 
     #[test]
