@@ -122,6 +122,7 @@ mod preview;
 mod props;
 mod query;
 mod rename;
+mod rich;
 mod rows;
 mod said;
 mod scroll;
@@ -214,6 +215,8 @@ const PLACE_READY: u32 = WM_APP + 25;
 const GOTO_READY: u32 = WM_APP + 26;
 /// The tree in the sidebar read a folder ([`tree`]).
 const TREE_READY: u32 = WM_APP + 27;
+/// Windows' preview handler showed the selection, or could not (`crow_win32::previewhost`).
+const RICH_READY: u32 = WM_APP + 28;
 static EJECTED_NOTE: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
 
 /// Says what went wrong on a worker, in the window [`EJECTED`] is posted to next.
@@ -2426,7 +2429,12 @@ impl Model {
             self.preview = None;
             return None;
         };
-        if self.preview.as_ref().is_some_and(|p| p.path == e.path) {
+        // Windows' preview handler is looked for where the pane shows it (not the strip).
+        let rich = !e.is_dir && !self.elsewhere() && !self.desktop && self.preview_shown();
+        if let Some(p) = self.preview.as_mut().filter(|p| p.path == e.path) {
+            if rich && !p.looked {
+                p.look_for_handler();
+            }
             return None;
         }
         let px = dpi::to_px(96.0, d).max(32) as u32;
@@ -2454,6 +2462,9 @@ impl Model {
             icon,
         );
         let on_disk = !e.is_dir && !self.elsewhere();
+        if rich {
+            info.look_for_handler();
+        }
         let want = on_disk.then(|| (info.key(), e.path.to_string_lossy().into_owned()));
         info.thumb_pending = want.is_some();
         self.preview = Some(info);
@@ -3839,6 +3850,8 @@ struct App {
     menu_at: (i32, i32),
     /// What Windows and apps have in the menu of files.
     item_menu: item_menu::ItemMenu,
+    /// Windows' preview handlers in the preview pane; `Err` when there can be none.
+    rich: Option<Result<crow_win32::previewhost::Host, ()>>,
 }
 
 /// A window shows all this (or is about to), which can wait for what takes a moment.
@@ -3934,6 +3947,7 @@ impl App {
             beside: Vec::new(),
             sent: std::sync::mpsc::channel(),
             item_menu: Default::default(),
+            rich: None,
         }
     }
 
@@ -4556,6 +4570,7 @@ impl App {
                 dpi::to_px(preview::THUMB, win.dpi()).max(64) as u32,
             );
         }
+        self.rich_preview(win, size);
         if let (Some(t), false) = (&self.thumbs, self.model.elsewhere()) {
             let size_dips = if self.model.desktop {
                 self.model.desk.icon
@@ -5304,6 +5319,14 @@ impl App {
         record: bool,
     ) {
         let op = op.into();
+        if matches!(
+            op,
+            fileops::Op::File(files::FileOp::Move | files::FileOp::Recycle | files::FileOp::Delete)
+                | fileops::Op::Purge
+                | fileops::Op::RenameIn
+        ) {
+            self.let_go_of(&items);
+        }
         let Some(ops) = self.ops.as_mut() else {
             self.model.note = Some(("File operations are unavailable".into(), true));
             return;
@@ -6484,6 +6507,14 @@ impl WindowHandler for App {
                 win.invalidate();
                 Some(0)
             }
+            RICH_READY => {
+                if let Some(Ok(h)) = &mut self.rich
+                    && h.arrived(m.wparam, m.lparam != 0)
+                {
+                    win.invalidate();
+                }
+                Some(0)
+            }
             THUMB_READY => {
                 if let Some(t) = &self.thumbs {
                     for (key, px, name) in t.take() {
@@ -6621,6 +6652,7 @@ impl WindowHandler for App {
                 if self.model.desktop {
                     self.said_enough(win);
                 }
+                self.focus_back(win);
                 let (x, y) = m.point();
                 let (dx, dy) = Self::point(win, &m);
                 let hit = self.model.hit(Self::size(win), dx, dy);
@@ -6634,6 +6666,7 @@ impl WindowHandler for App {
                 if self.model.desktop {
                     self.said_enough(win);
                 }
+                self.focus_back(win);
                 let (x, y) = m.point();
                 let (dx, dy) = Self::point(win, &m);
                 if let Some(frame) = self.model.rename_frame() {
@@ -7762,6 +7795,8 @@ impl WindowHandler for App {
                 Some(0)
             }
             WM_DESTROY => {
+                // The handler lets go of the file and its window while this one is there.
+                self.rich = None;
                 if !self.model.desktop {
                     self.keep_files(true);
                 }
@@ -8442,6 +8477,27 @@ fn snapshot(path: &str, start: PathBuf) -> crow_win32::Result<()> {
         if let Some((key, path)) = m.update_preview(d) {
             let t = files::thumbnail(&path, dpi::to_px(preview::THUMB, d) as u32);
             m.set_preview_thumb(&key, t);
+        }
+        // What Windows' preview handler shows of it, where it has one.
+        let a = preview::rich_area(m.preview_rect(size));
+        let (pw, ph) = (
+            dpi::to_px(a.w - 2.0 * preview::INSET, d),
+            dpi::to_px(a.h - 2.0 * preview::INSET, d),
+        );
+        let picture = m.preview.as_ref().and_then(|p| {
+            let h = p.handler?;
+            crow_win32::previewhost::picture(&p.path, h, pw, ph, rich::COLORS)
+        });
+        let image = picture.and_then(|b| {
+            let px = Pixels {
+                width: b.width,
+                height: b.height,
+                data: b.data,
+            };
+            m.renderer.image_from_pixels(&px, d as f32).ok()
+        });
+        if let Some(p) = &mut m.preview {
+            p.rich_picture = image;
         }
     }
     // CROWSHELL_SNAPSHOT_PINS: two pinned folders (shown, not saved).

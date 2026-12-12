@@ -195,6 +195,7 @@ impl App {
             self.rename_all(edited, &stem);
             return None;
         }
+        self.let_go_of(std::slice::from_ref(&from));
         match fileops::rename(&from, &to) {
             Ok(()) => {
                 self.model.undo.push(fileops::Undo::Rename {
@@ -226,6 +227,7 @@ impl App {
     fn rename_all(&mut self, edited: rename::Rename, stem: &str) {
         let mut items = vec![edited.path];
         items.extend(edited.others);
+        self.let_go_of(&items);
         let names = numbered(&items, stem, |p| p.exists());
         let mut done = Vec::new();
         let mut failed = None;
