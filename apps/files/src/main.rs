@@ -1508,6 +1508,18 @@ impl Model {
         self.relist(read);
     }
 
+    /// A folder's own icon comes with a `desktop.ini` in it, which Windows reads only while
+    /// the folder is read-only: when a folder changed so, its icon is asked for again.
+    fn forget_folder_icons(&mut self, now: &[Entry]) {
+        let changed = now.iter().filter(|e| e.is_dir).filter(|e| {
+            let before = self.entries.iter().find(|b| b.path == e.path);
+            before.is_some_and(|b| b.attrs != e.attrs || b.modified != e.modified)
+        });
+        for e in changed {
+            self.icons.remove(&icon_key(e));
+        }
+    }
+
     /// What is in the folder now.
     fn relist(&mut self, read: std::io::Result<Vec<Entry>>) {
         let mut keep = self.selected_entry().map(|e| e.path.clone());
@@ -1519,6 +1531,7 @@ impl Model {
             (keep, anchor) = (keep.map(now), anchor.map(now));
             // Their order is known, if they are the same.
             if *self.entries != entries {
+                self.forget_folder_icons(&entries);
                 *self.entries = entries;
             }
             self.error = None;

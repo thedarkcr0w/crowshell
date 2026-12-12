@@ -106,6 +106,17 @@ pub fn file_icon(path: &str) -> Option<Icon> {
     })
 }
 
+/// How many icons a file has (an `.ico` one, a program or library many): 0 when it has none
+/// or can't be read.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-extracticonexw>
+pub fn count(path: &str) -> u32 {
+    let path = wide(path);
+    // SAFETY: the path is NUL-terminated and outlives the call; with -1 and no places for
+    // icons the function only counts them.
+    let n = unsafe { ExtractIconExW(PCWSTR(path.as_ptr()), -1, None, None, 0) };
+    if n == u32::MAX { 0 } else { n }
+}
+
 /// The icon of a kind of file ("x.txt") or of folders, whether there is one or not.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shgetfileinfow>
 pub fn of_kind(name: &str, is_dir: bool) -> Option<Icon> {
