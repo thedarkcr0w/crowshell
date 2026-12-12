@@ -25,6 +25,7 @@ use crow_win32::{Msg, PxRect, Win, WindowHandler, dpi, files};
 use crate::notes::{self, Act, Ask, Notes, Said};
 use crate::place::Spot;
 use crow_ui::field::Typed;
+use crow_ui::stops;
 use crow_win32::toast::Does;
 
 pub const SHOW: u32 = WM_APP + 80;
@@ -117,6 +118,10 @@ pub struct Panel {
     rect: Option<PxRect>,
     visible: bool,
     hover: Option<Hit>,
+    /// What Tab went to and where: framed, and what Enter and Space click.
+    keyed: Option<(Hit, Rect)>,
+    /// The key that went down was Tab's, or clicked: its character is not written.
+    eat: bool,
     /// The day the arrow keys went to.
     cursor: Option<(u16, u16, u16)>,
     /// Week numbers are shown.
@@ -184,6 +189,8 @@ impl Panel {
             rect: None,
             visible: false,
             hover: None,
+            keyed: None,
+            eat: false,
             cursor: None,
             weeks: crow_config::Settings::load().weeks,
             year: now.year(),
@@ -307,6 +314,7 @@ impl Panel {
         self.place(win);
         self.visible = true;
         self.hover = None;
+        self.keyed = None;
         self.appear.begin(win, self.spot.edge);
         self.render(win);
         self.read(win, Ask::Read);
@@ -578,6 +586,11 @@ impl Panel {
         c.set_origin(0.0, self.below());
         self.draw_calendar(c);
         c.set_origin(0.0, 0.0);
+        if let Some((hit, at)) = self.keyed
+            && self.hit(at.x + at.w / 2.0, at.y + at.h / 2.0) == Some(hit)
+        {
+            stops::draw(c, at);
+        }
     }
 
     fn draw_glass(c: &mut Canvas<'_>, p: Rect) {
@@ -711,6 +724,100 @@ impl Panel {
         }
     }
 
+    fn press_at(&mut self, win: Win, x: f32, y: f32) {
+        let typing = match self.hit(x, y) {
+            Some(Hit::Note(n @ notes::Hit::Input(..))) => {
+                self.notes.press(n, (x, y), &self.renderer, Some(win))
+            }
+            _ => false,
+        };
+        if !typing {
+            self.notes.blur();
+        }
+        self.request_frame(win);
+    }
+
+    fn release_at(&mut self, win: Win, x: f32, y: f32) {
+        match self.hit(x, y) {
+            Some(Hit::Prev) => self.step(-1),
+            Some(Hit::Next) => self.step(1),
+            Some(Hit::Today) => {
+                let now = clock::now();
+                self.cursor = None;
+                self.year = now.year();
+                self.month = now.month();
+            }
+            Some(Hit::Settings) => {
+                self.hide(win);
+                if let Some(to) = self.reply_to {
+                    to.post(PICKED, 0, 0);
+                }
+                return;
+            }
+            Some(Hit::Note(n)) => self.pick_note(win, n),
+            None => {
+                let cal = Rect::new(MARGIN, MARGIN + self.below(), W, H);
+                if !cal.contains(x, y) && !self.notes_rect().contains(x, y) {
+                    self.hide(win);
+                }
+            }
+        }
+        self.request_frame(win);
+    }
+
+    /// What can be clicked in the window, as it was drawn.
+    fn stops(&self, win: Win) -> Vec<(Hit, Rect)> {
+        let (w, h) = win.client_size_px();
+        let d = win.dpi();
+        self.stops_in(dpi::to_dips(w as i32, d), dpi::to_dips(h as i32, d))
+    }
+
+    fn stops_in(&self, w: f32, h: f32) -> Vec<(Hit, Rect)> {
+        stops::find(Rect::new(0.0, 0.0, w, h), |x, y| self.hit(x, y))
+    }
+
+    /// Tab and Shift+Tab go through the buttons, the notifications and theirs, as in Windows'
+    /// notification center; Enter and Space click what Tab is at, Delete takes away the
+    /// notification. Whether the key was one of these.
+    fn keyed_key(&mut self, win: Win, m: &Msg) -> bool {
+        let k = m.vkey();
+        if key_down(VK_CONTROL) || key_down(VK_MENU) {
+            return false;
+        }
+        if k == VK_TAB.0 {
+            // From a box being written in, too: the box is left.
+            self.notes.blur();
+            let all = self.stops(win);
+            self.keyed = stops::next(&all, self.keyed, key_down(VK_SHIFT));
+        } else if (k == VK_RETURN.0 || k == 0x20) && !self.notes.typing() {
+            let Some((hit, at)) = self.keyed else {
+                return false;
+            };
+            if !m.repeated() {
+                let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0);
+                if self.hit(x, y) == Some(hit) {
+                    self.press_at(win, x, y);
+                    self.release_at(win, x, y);
+                }
+                // Where it is now, after what it did.
+                let now = self.stops(win).into_iter().find(|s| s.0 == hit);
+                self.keyed = now.or(self.keyed);
+            }
+        } else if let (true, Some((Hit::Note(notes::Hit::Open(id)), _))) =
+            (k == VK_DELETE.0 && !self.notes.typing(), self.keyed)
+        {
+            // Delete takes away the notification Tab is at, as in Windows.
+            self.pick_note(win, notes::Hit::Dismiss(id));
+            let all = self.stops(win);
+            self.keyed = stops::next(&all, self.keyed, false);
+        } else {
+            return false;
+        }
+        self.eat = true;
+        self.request_frame(win);
+        true
+    }
+
     fn point(&self, win: Win, m: &Msg) -> (f32, f32) {
         let (x, y) = m.point();
         let d = win.dpi();
@@ -776,6 +883,8 @@ impl WindowHandler for Panel {
                 }
                 None
             }
+            WM_CHAR if std::mem::take(&mut self.eat) => Some(0),
+            WM_KEYDOWN if self.keyed_key(win, &m) => Some(0),
             WM_CHAR | WM_KEYDOWN if self.typed(win, &m) => Some(0),
             WM_KEYDOWN => {
                 let k = m.vkey();
@@ -828,46 +937,14 @@ impl WindowHandler for Panel {
                 Some(0)
             }
             WM_LBUTTONDOWN => {
+                self.keyed = None;
                 let (x, y) = self.point(win, &m);
-                let typing = match self.hit(x, y) {
-                    Some(Hit::Note(n @ notes::Hit::Input(..))) => {
-                        self.notes.press(n, (x, y), &self.renderer, Some(win))
-                    }
-                    _ => false,
-                };
-                if !typing {
-                    self.notes.blur();
-                }
-                self.request_frame(win);
+                self.press_at(win, x, y);
                 Some(0)
             }
             WM_LBUTTONUP => {
                 let (x, y) = self.point(win, &m);
-                match self.hit(x, y) {
-                    Some(Hit::Prev) => self.step(-1),
-                    Some(Hit::Next) => self.step(1),
-                    Some(Hit::Today) => {
-                        let now = clock::now();
-                        self.cursor = None;
-                        self.year = now.year();
-                        self.month = now.month();
-                    }
-                    Some(Hit::Settings) => {
-                        self.hide(win);
-                        if let Some(to) = self.reply_to {
-                            to.post(PICKED, 0, 0);
-                        }
-                        return Some(0);
-                    }
-                    Some(Hit::Note(n)) => self.pick_note(win, n),
-                    None => {
-                        let cal = Rect::new(MARGIN, MARGIN + self.below(), W, H);
-                        if !cal.contains(x, y) && !self.notes_rect().contains(x, y) {
-                            self.hide(win);
-                        }
-                    }
-                }
-                self.request_frame(win);
+                self.release_at(win, x, y);
                 Some(0)
             }
             _ => None,
@@ -896,6 +973,12 @@ pub fn snapshot(path: &str) -> crow_win32::Result<()> {
         dpi::to_px(W + 2.0 * MARGIN, d) as u32,
         dpi::to_px(p.below() + H + 2.0 * MARGIN, d) as u32,
     );
+    // CROWSHELL_SNAPSHOT_TABS=n: Tab pressed so many times.
+    let tabs = std::env::var("CROWSHELL_SNAPSHOT_TABS").ok();
+    for _ in 0..tabs.and_then(|t| t.parse().ok()).unwrap_or(0) {
+        let all = p.stops_in(W + 2.0 * MARGIN, p.below() + H + 2.0 * MARGIN);
+        p.keyed = stops::next(&all, p.keyed, false);
+    }
     p.renderer.snapshot(w, h, d, path, |c| {
         let (cw, ch) = c.size();
         c.fill_rect(Rect::new(0.0, 0.0, cw, ch), Color::rgba(70, 90, 120, 1.0));
