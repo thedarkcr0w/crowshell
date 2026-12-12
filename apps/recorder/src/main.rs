@@ -76,6 +76,9 @@ struct Window {
     dir: PathBuf,
     sounds: Vec<Sound>,
     selected: Option<usize>,
+    /// Where the selected recording was drawn, when it was seen whole: the menu key opens
+    /// its menu.
+    selected_at: Option<Rect>,
     scroll: f32,
     recording: Option<(Recorder, PathBuf)>,
     /// How loud it was lately, the newest last.
@@ -128,6 +131,7 @@ impl Window {
             dir,
             sounds: Vec::new(),
             selected: None,
+            selected_at: None,
             scroll: 0.0,
             recording: None,
             levels: Vec::new(),
@@ -406,6 +410,7 @@ impl Window {
     fn draw_list(&mut self, ui: &mut Ui<'_, '_>, list: Rect) {
         const H: f32 = 56.0;
         let st = ui.st;
+        self.selected_at = None;
         if self.sounds.is_empty() {
             let r = Rect::new(list.x, list.y + 30.0, list.w, 30.0);
             ui.text("Nothing recorded yet", &st.body_c, r, FAINT);
@@ -417,6 +422,7 @@ impl Window {
         let Self {
             sounds,
             selected,
+            selected_at,
             playing,
             renaming,
             line,
@@ -433,6 +439,8 @@ impl Window {
                 ui.plate(r, 10.0, (ROW, i), Kind::Flat(false));
                 if *selected == Some(i) {
                     ui.c.fill_round_rect(r, 10.0, SELECTED);
+                    let whole = r.y >= list.y && r.bottom() <= list.bottom();
+                    *selected_at = (whole && renaming.is_none()).then_some(r);
                 }
                 let on = playing.as_ref().filter(|p| p.path == s.path);
                 let b = Rect::new(r.x + 8.0, r.y + 9.0, 34.0, 34.0);
@@ -482,6 +490,11 @@ impl Window {
 impl App for Window {
     fn tabs(&self) -> bool {
         true
+    }
+
+    /// The selected recording's menu, beside its button.
+    fn menu_at(&self) -> Option<(f32, f32)> {
+        self.selected_at.map(|r| (r.x + 70.0, r.y + r.h / 2.0))
     }
 
     fn draw(&mut self, ui: &mut Ui<'_, '_>) {
@@ -813,5 +826,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(minutes(61.9), "1:01");
         assert_eq!(minutes(3661.0), "1:01:01");
+    }
+
+    #[test]
+    fn the_menu_key_opens_the_selected_ones_menu() {
+        let _com = crow_win32::com::init_sta();
+        let dir = std::env::temp_dir().join(format!("crow-recorder-menu-{}", std::process::id()));
+        let r = Renderer::new().unwrap();
+        let mut a = Window::new(&r, dir.clone()).unwrap();
+        for name in ["one", "two"] {
+            a.sounds.push(Sound {
+                path: dir.join(name),
+                name: name.into(),
+                seconds: 3.0,
+                when: None,
+            });
+        }
+        let out = dir.with_extension("png").to_string_lossy().into_owned();
+        let mut asked = Vec::new();
+        app::snapshot(&out, SIZE, &r, &mut a, |d| {
+            asked.push(d.menu_key().map(|m| m.len()));
+            d.app.selected = Some(1);
+            let _ = d.draw();
+            asked.push(d.menu_key().map(|m| m.len()));
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(asked[0], None);
+        assert!(asked[1].is_some_and(|n| n >= 3), "{asked:?}");
+        assert_eq!(a.selected, Some(1));
     }
 }
