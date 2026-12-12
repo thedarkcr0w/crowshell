@@ -1,5 +1,6 @@
 //! The tabs and their panes, and what runs in them.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -27,19 +28,44 @@ const PATIENCE: Duration = Duration::from_secs(2);
 /// Whether `f` is a folder: on the PC's own drives at once, elsewhere on a thread, waited for
 /// `patience` at most (`None`: no answer by then).
 fn is_folder(f: &str, patience: Duration) -> Option<bool> {
+    are_folders(&[f.to_string()], patience).remove(f).flatten()
+}
+
+/// The same of several, asked all at once and waited for together: `patience` in all, not
+/// each (tabs coming back at the start, each in a folder on a share that is gone).
+fn are_folders(all: &[String], patience: Duration) -> HashMap<String, Option<bool>> {
+    let end = Instant::now() + patience;
     let is_dir = |f: &str| std::path::Path::new(f).is_dir();
-    if crow_win32::files::is_on_fixed_drive(f) {
-        return Some(is_dir(f));
-    }
     let (tx, rx) = std::sync::mpsc::channel();
-    let f = f.to_string();
-    std::thread::Builder::new()
-        .name("folder".into())
-        .spawn(move || {
-            let _ = tx.send(is_dir(&f));
-        })
-        .ok()?;
-    rx.recv_timeout(patience).ok()
+    let mut out = HashMap::new();
+    let mut asked = 0;
+    for f in all {
+        if out.contains_key(f) {
+            continue;
+        }
+        if crow_win32::files::is_on_fixed_drive(f) {
+            out.insert(f.clone(), Some(is_dir(f)));
+            continue;
+        }
+        out.insert(f.clone(), None);
+        let (tx, f) = (tx.clone(), f.clone());
+        let spawned = std::thread::Builder::new()
+            .name("folder".into())
+            .spawn(move || {
+                let there = is_dir(&f);
+                let _ = tx.send((f, there));
+            });
+        asked += usize::from(spawned.is_ok());
+    }
+    while asked > 0 {
+        let left = end.saturating_duration_since(Instant::now());
+        let Ok((f, there)) = rx.recv_timeout(left) else {
+            break;
+        };
+        out.insert(f, Some(there));
+        asked -= 1;
+    }
+    out
 }
 
 /// A program in the middle of a frame (synchronized output) is waited for so long.
@@ -435,6 +461,8 @@ pub struct Model {
     pub over: Over,
     /// Where things are in what lies over the window.
     pub hits: Vec<(Rect, OverHit)>,
+    /// Folders known to be there or not (`None`: no answer), while tabs come back.
+    known: Option<HashMap<String, Option<bool>>>,
 }
 
 /// Where a pane's text begins.
@@ -486,6 +514,7 @@ impl Model {
             dark: false,
             over: Over::None,
             hits: Vec::new(),
+            known: None,
         })
     }
 
@@ -775,10 +804,11 @@ impl Model {
         let mut folder = folder.or(of_profile).or_else(|| self.cwd.clone()).or(home);
         // Nothing starts in a folder that is gone, nor in one that doesn't answer (the console
         // host clears what would be said of it, as the shell starts).
-        if folder
-            .as_deref()
-            .is_some_and(|f| is_folder(f, PATIENCE) != Some(true))
-        {
+        let there = |f: &str| match self.known.as_ref().and_then(|k| k.get(f)) {
+            Some(answer) => *answer,
+            None => is_folder(f, PATIENCE),
+        };
+        if folder.as_deref().is_some_and(|f| there(f) != Some(true)) {
             folder = std::env::var("USERPROFILE").ok();
         }
         let (mut command, mut passing) = (None, false);
@@ -1097,8 +1127,23 @@ impl Model {
         }
     }
 
-    /// Opens what was written down.
+    /// Opens what was written down. Whether the tabs' folders are there is asked of all at
+    /// once first.
     pub fn reopen(&mut self, win: Win, s: &session::Session) {
+        let mut folders: Vec<String> = Vec::new();
+        for t in &s.tabs {
+            t.root.folders(&mut folders);
+        }
+        let of_profiles = self.profiles.iter().filter_map(|p| p.folder.clone());
+        folders.extend(of_profiles.chain(self.cwd.clone()));
+        folders.extend(std::env::var("USERPROFILE").ok());
+        folders.retain(|f| !f.is_empty());
+        self.known = Some(are_folders(&folders, PATIENCE));
+        self.reopen_tabs(win, s);
+        self.known = None;
+    }
+
+    fn reopen_tabs(&mut self, win: Win, s: &session::Session) {
         for t in &s.tabs {
             let mut panes = Vec::new();
             let Some(root) = self.open_node(win, &t.root, self.panel(), &mut panes) else {
@@ -1206,5 +1251,25 @@ mod tests {
         let answer = is_folder(r"\\192.0.2.1\x", Duration::from_millis(300));
         assert_ne!(answer, Some(true));
         assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    }
+
+    /// Five tabs on shares that are gone keep the start waiting once, not five times.
+    #[test]
+    fn folders_are_asked_together() {
+        let here = std::env::temp_dir().to_string_lossy().into_owned();
+        // 192.0.2.x is for documentation only (RFC 5737): no one is there.
+        let mut all: Vec<String> = (1..=5).map(|i| format!(r"\\192.0.2.{i}\x")).collect();
+        all.push(here.clone());
+        all.push(all[0].clone());
+        let t = Instant::now();
+        let known = are_folders(&all, Duration::from_millis(400));
+        assert!(
+            t.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(known.len(), 6);
+        assert_eq!(known[&here], Some(true));
+        assert!(all[..5].iter().all(|f| known[f] != Some(true)));
     }
 }

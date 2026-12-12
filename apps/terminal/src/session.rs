@@ -44,6 +44,14 @@ fn one_line(s: &str) -> String {
 }
 
 impl Node {
+    /// The folders its panes start in.
+    pub fn folders(&self, out: &mut Vec<String>) {
+        match self {
+            Node::Pane { folder, .. } => out.push(folder.clone()),
+            Node::Split { parts, .. } => parts.iter().for_each(|p| p.folders(out)),
+        }
+    }
+
     fn write(&self, out: &mut String) {
         match self {
             Node::Pane {
