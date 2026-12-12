@@ -126,9 +126,10 @@ fn replace(path: &Path, new: &Path) -> Result<()> {
     }
 }
 
-/// A name beside `path` for a file written to take its place, that is not taken.
+/// A name beside `path` for a file written to take its place, made there empty so that it is
+/// nobody else's: two saves at once get two of them.
 pub fn spare(path: &Path) -> Option<PathBuf> {
-    free_name(path, "new")
+    free_beside(path, "new").map(|(p, _)| p)
 }
 
 /// The old way: into the file that is there.
@@ -364,8 +365,11 @@ mod tests {
         let p = d.join("a.png");
         std::fs::write(&p, b"old").unwrap();
         crate::fileinfo::set_attributes(&p, crate::fileinfo::HIDDEN, 0).unwrap();
+        // Two saves at once get names of their own.
+        let (one, two) = (spare(&p).unwrap(), spare(&p).unwrap());
+        assert!(one != two && one != p);
+        let _ = (std::fs::remove_file(one), std::fs::remove_file(two));
         let new = spare(&p).unwrap();
-        assert_ne!(new, p);
         std::fs::write(&new, b"new").unwrap();
         put(&new, &p).unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"new");
