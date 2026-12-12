@@ -27,6 +27,10 @@ pub struct Tags {
     pub disc: u32,
     pub year: u32,
     pub seconds: f64,
+    /// Windows' stars, as Windows Media Player writes them: 0 for none, else 1 to 99
+    /// (1, 25, 50, 75, 99 for one to five).
+    /// <https://learn.microsoft.com/en-us/windows/win32/properties/props-system-rating>
+    pub rating: u32,
 }
 
 /// Reads the file: worker threads with COM only.
@@ -61,6 +65,7 @@ pub fn read(path: &Path) -> Option<Tags> {
             .unwrap_or(0),
         year: number("System.Media.Year") as u32,
         seconds: number("System.Media.Duration") as f64 / 10_000_000.0,
+        rating: number("System.Rating").min(99) as u32,
     })
 }
 
@@ -111,6 +116,7 @@ pub fn write(path: &Path, old: &Tags, new: &Tags) -> crate::Result<()> {
     for (name, was, is) in [
         ("System.Music.TrackNumber", old.track, new.track),
         ("System.Media.Year", old.year, new.year),
+        ("System.Rating", old.rating, new.rating.min(99)),
     ] {
         if was != is {
             set(name, number(is))?;
@@ -118,6 +124,23 @@ pub fn write(path: &Path, old: &Tags, new: &Tags) -> crate::Result<()> {
     }
     // SAFETY: a live store.
     unsafe { store.Commit() }
+}
+
+/// Gives a file Windows' stars, `rating` 1 to 99 ([`Tags::rating`]), or takes them away (0).
+/// As [`write`].
+pub fn rate(path: &Path, rating: u32) -> crate::Result<()> {
+    let old = Tags {
+        rating: u32::MAX,
+        ..Tags::default()
+    };
+    write(
+        path,
+        &old,
+        &Tags {
+            rating,
+            ..old.clone()
+        },
+    )
 }
 
 fn value<T>(
@@ -338,11 +361,20 @@ mod tests {
         assert_eq!((&t.title, &t.artist), (&new.title, &new.artist));
         assert_eq!((&t.album, &t.genre), (&new.album, &new.genre));
         assert_eq!((t.track, t.year), (4, 2023));
-        new.genre.clear();
-        new.track = 0;
+        // Four stars, as Windows Media Player gives them.
+        new.rating = 75;
         write(&f, &t, &new).unwrap();
         let t = read(&f).unwrap();
-        assert_eq!((t.genre.as_str(), t.track), ("", 0));
+        assert_eq!(t.rating, 75);
+        new.genre.clear();
+        new.track = 0;
+        new.rating = 0;
+        write(&f, &t, &new).unwrap();
+        let t = read(&f).unwrap();
+        assert_eq!((t.genre.as_str(), t.track, t.rating), ("", 0, 0));
+        rate(&f, 50).unwrap();
+        let t = read(&f).unwrap();
+        assert_eq!((t.rating, t.title.as_str()), (50, "Salt"));
         assert_eq!(t.title, "Salt");
         let _ = std::fs::remove_file(&f);
     }

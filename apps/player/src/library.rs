@@ -33,6 +33,10 @@ pub struct Song {
     pub disc: u32,
     pub year: u32,
     pub seconds: f64,
+    /// Windows' stars: 0 for none, else 1 to 99 ([`stars`]).
+    pub rating: u32,
+    /// When the file came to this PC (made there), in seconds since 1970.
+    pub added: u64,
     /// The file's size, and when it was written: what is known holds for that.
     pub stamp: (u64, u64),
 }
@@ -75,6 +79,7 @@ impl Song {
             s.album = t.album;
             s.genre = t.genre;
             (s.track, s.disc, s.year, s.seconds) = (t.track, t.disc, t.year, t.seconds);
+            s.rating = t.rating;
         }
         s
     }
@@ -82,7 +87,7 @@ impl Song {
     fn line(&self) -> String {
         let clean = |t: &str| t.replace(['\t', '\n', '\r'], " ");
         format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             self.path.display(),
             self.stamp.0,
             self.stamp.1,
@@ -94,12 +99,19 @@ impl Song {
             self.track,
             self.disc,
             self.year,
-            self.seconds
+            self.seconds,
+            self.rating,
+            self.added
         )
     }
 
     fn of_line(line: &str) -> Option<Self> {
-        let p: Vec<&str> = line.split('\t').collect();
+        let mut p: Vec<&str> = line.split('\t').collect();
+        // Lines of before stars were known: read again.
+        let old = p.len() == 12;
+        if old {
+            p.extend(["0", "0"]);
+        }
         let [
             path,
             size,
@@ -113,10 +125,13 @@ impl Song {
             disc,
             year,
             seconds,
+            rating,
+            added,
         ] = p.try_into().ok()?;
+        let stamp = (size.parse().ok()?, time.parse().ok()?);
         Some(Self {
             path: path.into(),
-            stamp: (size.parse().ok()?, time.parse().ok()?),
+            stamp: if old { (0, 0) } else { stamp },
             title: title.into(),
             artist: artist.into(),
             album_artist: by.into(),
@@ -126,7 +141,31 @@ impl Song {
             disc: disc.parse().ok()?,
             year: year.parse().ok()?,
             seconds: seconds.parse().ok()?,
+            rating: rating.parse::<u32>().ok()?.min(99),
+            added: added.parse().ok()?,
         })
+    }
+}
+
+/// How many stars Windows shows for a rating (0 to 5).
+/// <https://learn.microsoft.com/en-us/windows/win32/properties/props-system-rating>
+pub fn stars(rating: u32) -> u32 {
+    match rating {
+        0 => 0,
+        1..=12 => 1,
+        13..=37 => 2,
+        38..=62 => 3,
+        63..=87 => 4,
+        _ => 5,
+    }
+}
+
+/// The rating Windows writes for so many stars.
+pub fn rating(stars: u32) -> u32 {
+    match stars {
+        0 => 0,
+        1 => 1,
+        n => (n.min(5) - 1) * 25 - u32::from(n >= 5),
     }
 }
 
@@ -208,15 +247,25 @@ pub fn look(files: Vec<PathBuf>, known: &[Song]) -> Option<Vec<Song>> {
     let mut changed = false;
     let mut out = Vec::new();
     for path in files {
-        let stamp = std::fs::metadata(&path).ok().map_or((0, 0), |m| {
-            let t = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-            (m.len(), t.map_or(0, |t| t.as_secs()))
-        });
+        let meta = std::fs::metadata(&path).ok();
+        let secs = |t: std::io::Result<std::time::SystemTime>| {
+            let t = t.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+            t.map_or(0, |t| t.as_secs())
+        };
+        let stamp = meta
+            .as_ref()
+            .map_or((0, 0), |m| (m.len(), secs(m.modified())));
+        // What was copied here is made here then; what was moved keeps its time.
+        let added = meta.as_ref().map_or(0, |m| secs(m.created()));
         match old.get(path.as_path()) {
-            Some(s) if s.stamp == stamp => out.push((*s).clone()),
+            Some(s) if s.stamp == stamp && s.added == added => out.push((*s).clone()),
+            Some(s) if s.stamp == stamp => {
+                changed = true;
+                out.push(Song {
+                    added,
+                    ..(*s).clone()
+                });
+            }
             _ => {
                 changed = true;
                 // A film's name says enough, and reading one takes longer.
@@ -224,7 +273,11 @@ pub fn look(files: Vec<PathBuf>, known: &[Song]) -> Option<Vec<Song>> {
                     true => Song::plain(&path),
                     false => Song::read(&path),
                 };
-                out.push(Song { stamp, ..song });
+                out.push(Song {
+                    stamp,
+                    added,
+                    ..song
+                });
             }
         }
     }
@@ -364,6 +417,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stars_as_windows_has_them() {
+        let all: Vec<u32> = (0..=5).map(rating).collect();
+        assert_eq!(all, [0, 1, 25, 50, 75, 99]);
+        for n in 0..=5 {
+            assert_eq!(stars(rating(n)), n);
+        }
+        assert_eq!(
+            [stars(12), stars(13), stars(62), stars(63), stars(88)],
+            [1, 2, 3, 4, 5]
+        );
+        assert_eq!(stars(255), 5);
+    }
+
+    #[test]
     fn lists_of_other_programs() {
         let wpl = r#"<?wpl version="1.0"?><smil><body><seq>
             <media src="..\A &amp; B\It&apos;s.mp3" tid="{1}"/>
@@ -384,6 +451,8 @@ mod tests {
             track: 3,
             year: 1999,
             seconds: 61.5,
+            rating: 75,
+            added: 1_700_000_000,
             stamp: (12, 34),
             ..Default::default()
         };
@@ -397,6 +466,11 @@ mod tests {
             s
         );
         assert!(Song::of_line("nonsense").is_none());
+        // Of before there were stars: known, but to be read again.
+        let line = s.line();
+        let fields: Vec<&str> = line.trim_end().split('\t').collect();
+        let old = Song::of_line(&fields[..12].join("\t")).unwrap();
+        assert_eq!((old.title.as_str(), old.stamp), ("One two", (0, 0)));
         assert_eq!(s.by(), "Somebody");
         assert!(Song::plain(Path::new("x.MKV")).film());
         assert!(!playable(Path::new("x.txt")));
