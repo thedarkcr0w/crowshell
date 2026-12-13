@@ -28,6 +28,7 @@ python scripts\memory-map.py <pid> --modules --regions 30   # where a process' m
 .\target\release\crowshell.exe --snapshot-classic s.png all  # the classic start menu (all programs, or a query); also -run, -jump, -folder, -flip, -peek
 .\target\release\crowshell.exe --snapshot-tray t.png       # more of them: -assist, -banner, -calendar, -clipboard, -emoji, -layouts, -menu, -monitor, -osd, -preview, -quick, -switcher, -taskview (see `main.rs`); never -screenshot, which takes the real screen
 .\scripts\install.ps1                                      # build, install for this user, start at sign-in; -NoBuild, -NoStart, -Uninstall
+.\scripts\make-setup.ps1                                   # a setup for another PC (target\setup and a .zip): the release, this user's settings.ini, Setup.cmd; -NoSettings, -Zip
 .\target\release\crowshell-terminal.exe --snapshot t.png cmd /k crowfetch  # the terminal after a command ran
 .\target\release\crowshell-manage.exe devices             # Manage, on one of its tools
 .\target\release\crowshell-gadgets.exe --snapshot g.png      # all desktop gadgets (or one: clock, note ...; `gallery`)
