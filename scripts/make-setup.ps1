@@ -19,7 +19,9 @@ starts (beside Explorer, or in its place) is chosen afterwards in CrowShell Sett
 #>
 param(
     [string]$Zip,
-    [switch]$NoSettings
+    [switch]$NoSettings,
+    # The setup leaves Task Manager as Windows has it (by default it gives Tasks its place).
+    [switch]$NoTaskManager
 )
 $ErrorActionPreference = 'Stop'
 
@@ -45,6 +47,7 @@ foreach ($a in $apps) { Copy-Item (Join-Path $release "$a.exe") $bin }
 Copy-Item $install $out
 
 $setupArgs = '-From "%~dp0bin"'
+if (-not $NoTaskManager) { $setupArgs += ' -TaskManager' }
 if (-not $NoSettings) {
     $own = Join-Path $env:LOCALAPPDATA 'CrowShell\settings.ini'
     if (Test-Path $own) {
@@ -80,7 +83,9 @@ CrowShell
 
 To install: unpack this folder anywhere, then double-click Setup.cmd. It installs for the user
 who runs it (no administrator needed) into %LOCALAPPDATA%\Programs\CrowShell, adds Start menu
-shortcuts, starts the dock, and starts it again at every sign-in.$(if (-not $NoSettings) { "
+shortcuts, starts the dock, and starts it again at every sign-in.$(if (-not $NoTaskManager) { "
+Ctrl+Alt+Del and Ctrl+Shift+Esc open CrowShell's Tasks in place of Task Manager: Windows asks
+for an administrator once for that (Shift held while it opens still gives Windows' own)." })$(if (-not $NoSettings) { "
 
 The settings of the PC this was made on come along (settings\settings.ini). Settings that were
 on this PC already are kept beside them as settings.ini.before-setup." })

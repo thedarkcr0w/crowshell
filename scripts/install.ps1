@@ -26,7 +26,10 @@ param(
     # A folder with the programs already built (a setup for another PC): nothing is built.
     [string]$From,
     # A folder with settings to take (settings.ini): what is there already is kept beside it.
-    [string]$Settings
+    [string]$Settings,
+    # Ctrl+Alt+Del and Ctrl+Shift+Esc open CrowShell's Tasks (for everybody on the PC; Windows
+    # asks for an administrator). As the switch in CrowShell Settings, Dock.
+    [switch]$TaskManager
 )
 $ErrorActionPreference = 'Stop'
 
@@ -292,6 +295,29 @@ foreach ($s in $shortcuts) {
     $lnk.Save()
 }
 Write-Host "Start menu shortcuts: $menu"
+
+# Task Manager's place: Tasks has it where the user gave it (here, or in Settings), and the copy
+# that Windows starts is then this version too.
+$taskmgr = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe'
+$held = (Get-ItemProperty $taskmgr -Name Debugger -ErrorAction SilentlyContinue).Debugger
+$copy = Join-Path $env:ProgramFiles 'CrowShell\crowshell-tasks.exe'
+$ours = "$held" -match 'crowshell-tasks'
+$stale = $ours -and (-not (Test-Path $copy) -or
+    (Get-FileHash $copy).Hash -ne (Get-FileHash (Join-Path $dest 'crowshell-tasks.exe')).Hash)
+if ($TaskManager -or $stale) {
+    try {
+        $settingsExe = Join-Path $dest 'crowshell-settings.exe'
+        Start-Process $settingsExe '--elevated task-manager on none' -Verb RunAs -Wait
+        $held = (Get-ItemProperty $taskmgr -Name Debugger -ErrorAction SilentlyContinue).Debugger
+        if ("$held" -match 'crowshell-tasks') {
+            Write-Host 'Ctrl+Alt+Del and Ctrl+Shift+Esc open Tasks.'
+        } else {
+            Write-Warning 'Task Manager stays Windows'' own (another program has its place, or nothing was allowed).'
+        }
+    } catch {
+        Write-Warning 'Task Manager stays Windows'' own: that needs an administrator.'
+    }
+}
 
 if (-not $NoStart) {
     $closed = $false
