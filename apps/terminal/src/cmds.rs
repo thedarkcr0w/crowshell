@@ -11,16 +11,24 @@ pub enum Cmd {
     NewWindow,
     Duplicate,
     ClosePane,
+    /// The program of the pane ended: start it again.
+    Restart,
     CloseTab,
     CloseOthers,
+    /// The tabs after this one.
+    CloseRight,
     SplitRight,
     SplitDown,
+    /// The same program beside or below, where there is more room.
+    SplitSame,
     /// A pane beside this one, of a profile.
     SplitOpen(usize),
     Focus(Side),
     Push(Side),
     /// One pane fills the tab, or no longer.
     ZoomPane,
+    /// The pane goes into a tab of its own.
+    PaneToTab,
     NextTab,
     BeforeTab,
     Tab(usize),
@@ -31,6 +39,10 @@ pub enum Cmd {
     Copy,
     Paste,
     SelectAll,
+    /// The last command and what it wrote.
+    SelectCommand,
+    /// Selecting with the keyboard, or no longer.
+    Mark,
     Clear,
     Bigger,
     Smaller,
@@ -47,6 +59,8 @@ pub enum Cmd {
     Palette,
     Settings,
     Export,
+    /// The folder the program is in, in Files.
+    OpenFolder,
     Elevated,
 }
 
@@ -77,18 +91,32 @@ pub fn all(profiles: &[Profile]) -> Vec<(Cmd, String, String)> {
     add(Cmd::Duplicate, "Duplicate tab", "Ctrl+Shift+D");
     add(Cmd::SplitRight, "Split to the right", "Alt+Shift++");
     add(Cmd::SplitDown, "Split down", "Alt+Shift+-");
+    add(Cmd::SplitSame, "Duplicate pane", "Alt+Shift+D");
     for (i, p) in profiles.iter().enumerate().filter(|(_, p)| !p.hidden) {
         add(Cmd::SplitOpen(i), &format!("Split: {}", p.name), "");
     }
     add(Cmd::ClosePane, "Close", "Ctrl+Shift+W");
+    add(
+        Cmd::Restart,
+        "Start the program that ended again",
+        "Ctrl+Shift+R",
+    );
     add(Cmd::CloseTab, "Close tab", "");
     add(Cmd::CloseOthers, "Close other tabs", "");
+    add(Cmd::CloseRight, "Close the tabs to the right", "");
     add(Cmd::Find, "Find", "Ctrl+Shift+F");
     add(Cmd::Copy, "Copy", "Ctrl+Shift+C");
     add(Cmd::Paste, "Paste", "Ctrl+V");
     add(Cmd::SelectAll, "Select all", "Ctrl+Shift+A");
+    add(
+        Cmd::SelectCommand,
+        "Select the last command and what it wrote",
+        "",
+    );
+    add(Cmd::Mark, "Select with the keyboard (mark)", "Ctrl+Shift+M");
     add(Cmd::Clear, "Clear everything", "Ctrl+Shift+K");
     add(Cmd::Export, "Save the text to a file", "");
+    add(Cmd::OpenFolder, "Open the folder in Files", "");
     add(Cmd::Rename, "Rename tab", "");
     for (i, (name, _)) in TAB_COLORS.iter().enumerate() {
         add(Cmd::Color(Some(i)), &format!("Color the tab: {name}"), "");
@@ -118,6 +146,7 @@ pub fn all(profiles: &[Profile]) -> Vec<(Cmd, String, String)> {
         );
     }
     add(Cmd::ZoomPane, "This pane fills the tab, or no longer", "");
+    add(Cmd::PaneToTab, "Move the pane to a new tab", "");
     add(Cmd::Bigger, "Larger text", "Ctrl++");
     add(Cmd::Smaller, "Smaller text", "Ctrl+-");
     add(Cmd::UsualSize, "Text in its usual size", "Ctrl+0");
@@ -167,11 +196,13 @@ pub fn of_keys(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
             0x54 => Cmd::NewTab,
             0x31..=0x39 => Cmd::Open(vk as usize - 0x31),
             0x57 => Cmd::ClosePane,
+            0x52 => Cmd::Restart,
             0x44 => Cmd::Duplicate,
             0x4E => Cmd::NewWindow,
             0x46 => Cmd::Find,
             0x50 => Cmd::Palette,
             0x41 => Cmd::SelectAll,
+            0x4D => Cmd::Mark,
             0x4B => Cmd::Clear,
             0x43 => Cmd::Copy,
             0x56 => Cmd::Paste,
@@ -207,6 +238,7 @@ pub fn of_keys(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
         (false, true, true) => match vk {
             0xBB | 0x6B => Cmd::SplitRight,
             0xBD | 0x6D => Cmd::SplitDown,
+            0x44 => Cmd::SplitSame,
             _ => Cmd::Push(side()?),
         },
         (false, false, true) if vk == 0x0D => Cmd::Fullscreen,

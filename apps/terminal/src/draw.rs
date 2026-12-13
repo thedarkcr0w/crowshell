@@ -8,7 +8,7 @@ use crow_config::terminal::Cursor;
 use crow_render::{Canvas, Color, Rect};
 use crow_theme::{window as wt, *};
 
-use crate::model::{Fonts, Hit, Model, Pane, grid_origin};
+use crate::model::{Fonts, Hit, Model, Pane, back_chip, grid_origin, scroll_track, thumb};
 use crate::over::Over;
 
 use crate::vt::{
@@ -295,6 +295,11 @@ impl Model {
             if let Some((from, to)) = p.selection.and_then(|s| s.of_line(n, cols)) {
                 c.fill_rect(cells(from, to), ACCENT.with_alpha(0.38));
             }
+            // Where the keyboard is, in mark mode.
+            if let Some(s) = p.selection.filter(|s| p.marking && s.to.0 == n) {
+                let r = cells(s.to.1, s.to.1 + 1);
+                c.stroke_round_rect(r.inset(0.5, 0.5), 1.0, ACCENT, 1.0);
+            }
             let begin = finds.partition_point(|m| m.1.0 < n);
             for (i, m) in finds.iter().enumerate().skip(begin) {
                 if m.0.0 > n {
@@ -317,7 +322,8 @@ impl Model {
                 c.line((r.x, uy), (r.right(), uy), TEXT, 1.0);
             }
         }
-        if p.offset == 0 && p.term.modes.cursor_visible && !p.exited {
+        let marking = p.marking && p.selection.is_some();
+        if p.offset == 0 && p.term.modes.cursor_visible && !p.exited && !marking {
             let hidden = self.dark && active && self.focused;
             let (r, col) = p.term.cursor;
             let wide = p.term.view_line(r, 0).get(col).is_some_and(|c| c.wide == 1);
@@ -537,16 +543,18 @@ impl Model {
     }
 
     fn draw_scroll_hint(&self, c: &mut Canvas<'_>, place: Rect, p: &Pane) {
-        // A slim position bar on the right edge and a "back to now" chip.
-        let view = p.term.size().1 as f32;
-        let total = p.term.back() as f32 + view;
-        let first = (p.term.back() - p.offset.min(p.term.back())) as f32;
-        let track = Rect::new(place.right() - 8.0, place.y + 8.0, 3.0, place.h - 16.0);
-        let h = (track.h * view / total).max(24.0);
-        let y = track.y + (track.h - h) * first / (total - view).max(1.0);
-        c.fill_round_rect(Rect::new(track.x, y, track.w, h), 1.5, MUTED);
-        let chip = Rect::new(place.right() - 190.0, place.bottom() - 40.0, 170.0, 28.0);
+        // A slim position bar on the right edge (it can be dragged) and a "back to now" chip.
+        let track = scroll_track(place);
+        let (y, h) = thumb(track, p.term.back(), p.term.size().1, p.offset);
+        let held = matches!(self.hover, Some(Hit::Bar(id)) if id == p.id);
+        let color = if held { TEXT } else { MUTED };
+        c.fill_round_rect(Rect::new(track.x, y, track.w, h), 1.5, color);
+        let chip = back_chip(place);
+        let over = matches!(self.hover, Some(Hit::Back(id)) if id == p.id);
         c.fill_round_rect(chip, 14.0, MENU);
+        if over {
+            c.fill_round_rect(chip, 14.0, wt::CARD_HOVER);
+        }
         c.stroke_round_rect(chip.inset(0.5, 0.5), 13.5, wt::BORDER, 1.0);
         c.text(
             &utf16(&format!(

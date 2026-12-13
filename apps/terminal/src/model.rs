@@ -191,6 +191,8 @@ pub struct Pane {
     /// It goes when its program ends, as console windows do.
     pub passing: bool,
     pub selection: Option<Select>,
+    /// The selection is made with the keyboard (mark mode): its end moves with the arrows.
+    pub marking: bool,
     pub look: Look,
     pub fonts: Rc<Fonts>,
     /// The bell rang.
@@ -395,6 +397,10 @@ pub enum Hit {
     Grid(usize),
     /// Between panes: they are beside each other.
     Divider(bool),
+    /// The bar on the right of a pane that is scrolled back: dragged, it scrolls.
+    Bar(usize),
+    /// The chip that says how far a pane is scrolled back: clicked, it goes back to now.
+    Back(usize),
     Over(OverHit),
     /// The window's own caption buttons (the title bar is ours).
     Minimize,
@@ -466,6 +472,36 @@ pub struct Model {
 }
 
 /// Where a pane's text begins.
+/// The bar that shows how far a pane in `place` is scrolled back.
+pub fn scroll_track(place: Rect) -> Rect {
+    Rect::new(place.right() - 8.0, place.y + 8.0, 3.0, place.h - 16.0)
+}
+
+/// The chip that says so ("120 lines back").
+pub fn back_chip(place: Rect) -> Rect {
+    Rect::new(place.right() - 190.0, place.bottom() - 40.0, 170.0, 28.0)
+}
+
+/// The part of the bar that is seen, of `back` lines of scrollback and a screen of `view`,
+/// scrolled back by `offset`: its top and height.
+pub fn thumb(track: Rect, back: usize, view: usize, offset: usize) -> (f32, f32) {
+    let (back, view) = (back as f32, view as f32);
+    let first = back - (offset as f32).min(back);
+    let h = (track.h * view / (back + view)).max(24.0).min(track.h);
+    (track.y + (track.h - h) * first / back.max(1.0), h)
+}
+
+/// How far back to scroll so that the middle of the seen part of the bar is at `y`.
+pub fn offset_at(track: Rect, back: usize, view: usize, y: f32) -> usize {
+    let (_, h) = thumb(track, back, view, 0);
+    let room = track.h - h;
+    if room <= 0.0 {
+        return 0;
+    }
+    let part = ((y - h / 2.0 - track.y) / room).clamp(0.0, 1.0);
+    back - (part * back as f32).round() as usize
+}
+
 pub fn grid_origin(place: Rect) -> (f32, f32) {
     (place.x + 10.0, place.y + 8.0)
 }
@@ -628,6 +664,18 @@ impl Model {
         }
         if let Some(d) = self.divider_at(x, y) {
             return Some(Hit::Divider(d.beside));
+        }
+        for (id, place) in self.places() {
+            if !self.pane_of(id).is_some_and(|p| p.offset > 0) {
+                continue;
+            }
+            if back_chip(place).contains(x, y) {
+                return Some(Hit::Back(id));
+            }
+            let t = scroll_track(place);
+            if Rect::new(t.x - 6.0, t.y, t.w + 12.0, t.h).contains(x, y) {
+                return Some(Hit::Bar(id));
+            }
         }
         let mut places = self.places().into_iter();
         places.find(|p| p.1.contains(x, y)).map(|p| Hit::Grid(p.0))
@@ -875,6 +923,7 @@ impl Model {
             offset: 0,
             passing,
             selection: None,
+            marking: false,
             look,
             fonts,
             flash: None,
@@ -956,6 +1005,84 @@ impl Model {
                 false
             }
         }
+    }
+
+    /// Takes the active pane out of its tab into a tab of its own after it, with its program;
+    /// false when it is the only one.
+    pub fn pane_to_tab(&mut self) -> bool {
+        let i = self.active;
+        let Some(t) = self.tabs.get_mut(i).filter(|t| t.panes.len() > 1) else {
+            return false;
+        };
+        let id = t.active;
+        let (Some(k), Some(root)) = (
+            t.panes.iter().position(|p| p.id == id),
+            t.root.clone().without(id),
+        ) else {
+            return false;
+        };
+        t.root = root;
+        t.active = t.root.panes()[0];
+        t.zoomed = false;
+        let pane = t.panes.remove(k);
+        let color = pane.profile.and_then(|p| self.profiles.get(p)?.color);
+        self.tabs.insert(
+            i + 1,
+            Tab {
+                root: Node::Leaf(id),
+                active: id,
+                zoomed: false,
+                name: None,
+                color,
+                activity: false,
+                panes: vec![pane],
+            },
+        );
+        self.active = i + 1;
+        self.fit();
+        true
+    }
+
+    /// Starts the program of a pane whose program ended again, in the same place and folder
+    /// (in a new screen); false when there is nothing to start again.
+    pub fn restart(&mut self, win: Win, id: usize) -> bool {
+        let area = self.panel();
+        let Some(t) = self
+            .tabs
+            .iter()
+            .position(|t| t.panes.iter().any(|p| p.id == id))
+        else {
+            return false;
+        };
+        let Some(place) = self.tabs[t].places(area).into_iter().find(|p| p.0 == id) else {
+            return false;
+        };
+        let Some(p) = self.tabs[t].panes.iter().find(|p| p.id == id) else {
+            return false;
+        };
+        // One that was handed over can't be asked for again.
+        if !p.exited || p.passing {
+            return false;
+        }
+        let what = match (&p.command, p.profile) {
+            (Some(c), _) => What::Line(c.clone(), p.name.clone()),
+            (None, Some(i)) => What::Profile(i),
+            (None, None) => return false,
+        };
+        let folder = p.now_in();
+        let Some(new) = self.start(win, what, folder, place.1) else {
+            return false;
+        };
+        let tab = &mut self.tabs[t];
+        tab.root.replace(id, new.id);
+        if tab.active == id {
+            tab.active = new.id;
+        }
+        if let Some(slot) = tab.panes.iter_mut().find(|p| p.id == id) {
+            *slot = new; // the ended one's pseudoconsole closes
+        }
+        self.fit();
+        true
     }
 
     /// Closes a tab; whether there is none left.
@@ -1075,9 +1202,12 @@ impl Model {
             return Change::Gone;
         }
         let name = p.name.clone();
-        let key = match tab.panes.len() {
-            1 => "Press Enter to close this tab.",
-            _ => "Press Enter to close this pane.",
+        let again = p.profile.is_some() || p.command.is_some();
+        let key = match (tab.panes.len(), again) {
+            (1, true) => "Press Enter to close this tab, Ctrl+Shift+R to start it again.",
+            (_, true) => "Press Enter to close this pane, Ctrl+Shift+R to start it again.",
+            (1, false) => "Press Enter to close this tab.",
+            (_, false) => "Press Enter to close this pane.",
         };
         let notice = format!("{name} ended (exit code {code}). {key}");
         if let Some(p) = tab.panes.iter_mut().find(|p| p.id == id) {
@@ -1226,6 +1356,25 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bar_scrolls_as_far_as_it_is_dragged() {
+        let track = Rect::new(0.0, 10.0, 3.0, 500.0);
+        let (back, view) = (1000, 50);
+        // At the top: all the way back; at the bottom: now.
+        assert_eq!(offset_at(track, back, view, 0.0), back);
+        assert_eq!(offset_at(track, back, view, 900.0), 0);
+        // What is shown is where it was put.
+        for offset in [1, 250, 500, 999] {
+            let (top, h) = thumb(track, back, view, offset);
+            let again = offset_at(track, back, view, top + h / 2.0);
+            assert!(again.abs_diff(offset) <= 2, "{offset}: {again}");
+        }
+        // A bar too short to move in.
+        let short = Rect::new(0.0, 0.0, 3.0, 20.0);
+        assert_eq!(offset_at(short, 10, 5, 5.0), 0);
+        assert_eq!(thumb(short, 10, 5, 3).1, 20.0);
+    }
 
     #[test]
     fn what_is_selected_in_a_line() {

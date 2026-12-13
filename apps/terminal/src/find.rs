@@ -1,6 +1,6 @@
 //! Finding text, links and words in what a terminal shows.
 
-use crate::vt::Term;
+use crate::vt::{PROMPT, Term};
 
 /// A cell: line number and column.
 pub type At = (usize, usize);
@@ -164,6 +164,19 @@ pub fn line(t: &Term, at: At) -> Option<(At, At)> {
     Some((line[0].1, line[last].1))
 }
 
+/// The last command that ended and what it wrote, by the marks the shell makes where its
+/// prompts begin (`profiles::with_marks`): from the prompt before the last one to the last line
+/// before that which is not blank.
+pub fn last_command(t: &Term) -> Option<(At, At)> {
+    let prompt = |n: &usize| t.marks(*n) & PROMPT != 0;
+    let mut prompts = (t.first_line()..t.end_line()).rev().filter(prompt);
+    let (next, from) = (prompts.next()?, prompts.next()?);
+    let blank = |n: usize| t.line(n).iter().all(|c| c.empty());
+    let last = (from..next).rev().find(|n| !blank(*n))?;
+    let end = t.line(last).iter().rposition(|c| !c.empty())?;
+    Some(((from, 0), (last, end)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +218,21 @@ mod tests {
         let l = link(&t, (0, 2)).unwrap();
         assert_eq!((l.1, l.2.as_str()), ((0, 3), "https://x.y/z"));
         assert_eq!(link(&t, (0, 6)), None);
+    }
+
+    #[test]
+    fn the_last_command_is_between_the_last_prompts() {
+        let a = "\x1b]133;A\x1b\\";
+        let t = Term::new(20, 8);
+        assert_eq!(last_command(&t), None);
+        let t = fed(20, &format!("{a}C:\\>dir\r\n a\r\n bc\r\n\r\n{a}C:\\>"));
+        assert_eq!(last_command(&t), Some(((0, 0), (2, 2))));
+        // One prompt only: nothing ended yet.
+        let t = fed(20, &format!("{a}C:\\>dir\r\n a"));
+        assert_eq!(last_command(&t), None);
+        // The newest of several.
+        let t = fed(20, &format!("{a}> x\r\n1\r\n{a}> y\r\n22\r\n{a}> "));
+        assert_eq!(last_command(&t), Some(((2, 0), (3, 1))));
     }
 
     #[test]

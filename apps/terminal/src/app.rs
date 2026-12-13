@@ -19,7 +19,8 @@ use crow_win32::{dpi, dwm, monitor};
 use crate::cmds::{self, Cmd};
 use crate::find::{self, At};
 use crate::keys::{self, Mods, MouseEvent};
-use crate::model::{Change, Hit, Model, SYNC_MS, Select, What};
+use crate::mark;
+use crate::model::{self, Change, Hit, Model, SYNC_MS, Select, What, scroll_track};
 use crate::over::{Find, Over, OverHit, Palette};
 use crate::panes::Divider;
 use crate::session::Session;
@@ -73,6 +74,8 @@ enum Drag {
     Tab(usize, f32, bool),
     /// On a link, which opens when the mouse goes up there.
     Link(String),
+    /// The bar of a pane that is scrolled back.
+    Bar(usize),
 }
 
 pub struct App {
@@ -472,7 +475,7 @@ impl App {
         match p.selected() {
             Some(s) => {
                 let _ = crow_win32::clipboard::set_text(win, &s);
-                p.selection = None;
+                (p.selection, p.marking) = (None, false);
                 win.invalidate();
                 true
             }
@@ -858,6 +861,9 @@ impl App {
         if self.model.tabs.len() > 1 {
             entries.push(self.item(Cmd::CloseOthers, '\u{E711}', "Close the others"));
         }
+        if self.model.active + 1 < self.model.tabs.len() {
+            entries.push(self.item(Cmd::CloseRight, '\u{E711}', "Close those to the right"));
+        }
         self.show_menu(win, entries, at);
     }
 
@@ -879,12 +885,17 @@ impl App {
         for (c, glyph, label) in [
             (Cmd::SplitRight, '\u{E745}', "Split to the right"),
             (Cmd::SplitDown, '\u{E744}', "Split down"),
+            (Cmd::SplitSame, '\u{E8C8}', "Duplicate pane"),
             (Cmd::Clear, '\u{E894}', "Clear everything"),
             (Cmd::Export, '\u{E74E}', "Save the text to a file"),
-            (Cmd::ClosePane, '\u{E711}', "Close"),
+            (Cmd::OpenFolder, '\u{E838}', "Open the folder in Files"),
         ] {
             entries.push(self.item(c, glyph, label));
         }
+        if self.model.tab().is_some_and(|t| t.panes.len() > 1) {
+            entries.push(self.item(Cmd::PaneToTab, '\u{E8A7}', "Move to a new tab"));
+        }
+        entries.push(self.item(Cmd::ClosePane, '\u{E711}', "Close"));
         self.show_menu(win, entries, at);
     }
 
@@ -912,20 +923,39 @@ impl App {
                 let what = self.same();
                 self.split(win, c == Cmd::SplitRight, what, here);
             }
-            Cmd::SplitOpen(i) => {
-                let pane = self.model.pane().and_then(|p| self.model.place_of(p.id));
-                let beside = pane.is_none_or(|r| r.w > r.h * 1.4);
-                self.split(win, beside, What::Profile(i), None);
+            Cmd::SplitOpen(i) => self.split(win, self.wider(), What::Profile(i), None),
+            Cmd::SplitSame => {
+                let what = self.same();
+                self.split(win, self.wider(), what, here);
             }
             Cmd::ClosePane => {
                 if let Some(id) = self.model.pane().map(|p| p.id) {
                     self.close_pane(win, id);
                 }
             }
+            Cmd::Restart => {
+                let Some(id) = self.model.pane().filter(|p| p.exited).map(|p| p.id) else {
+                    return false; // the program's key
+                };
+                if !self.model.restart(win, id) {
+                    return false;
+                }
+                self.refresh(win);
+            }
             Cmd::CloseTab => self.close_tab(win, self.model.active),
             Cmd::CloseOthers => {
                 let keep = self.model.active;
                 for i in (0..self.model.tabs.len()).rev().filter(|i| *i != keep) {
+                    self.model.close_tab(i);
+                }
+                self.refresh(win);
+            }
+            Cmd::CloseRight => {
+                let keep = self.model.active;
+                if keep + 1 >= self.model.tabs.len() {
+                    return false;
+                }
+                for i in (keep + 1..self.model.tabs.len()).rev() {
                     self.model.close_tab(i);
                 }
                 self.refresh(win);
@@ -955,6 +985,13 @@ impl App {
                     t.zoomed = !t.zoomed;
                     self.fit(win);
                 }
+            }
+            Cmd::PaneToTab => {
+                if !self.model.pane_to_tab() {
+                    return false;
+                }
+                self.settle_later(win);
+                self.refresh(win);
             }
             Cmd::NextTab | Cmd::BeforeTab => {
                 let n = self.model.tabs.len();
@@ -1001,6 +1038,44 @@ impl App {
                         to: (last, p.term.size().0 - 1),
                         block: false,
                     });
+                }
+                win.invalidate();
+            }
+            Cmd::SelectCommand => {
+                let Some(p) = self.model.pane_mut() else {
+                    return false;
+                };
+                let Some((from, to)) = find::last_command(&p.term) else {
+                    return false;
+                };
+                p.selection = Some(Select {
+                    from,
+                    to,
+                    block: false,
+                });
+                p.marking = false;
+                p.show_line(from.0);
+                self.copy_selected(win, true);
+                win.invalidate();
+            }
+            Cmd::Mark => {
+                let Some(p) = self.model.pane_mut() else {
+                    return false;
+                };
+                if p.marking && p.selection.is_some() {
+                    (p.selection, p.marking) = (None, false);
+                } else {
+                    // Where the cursor is, or the top of what is seen.
+                    let at = match p.offset {
+                        0 => (p.term.screen_line() + p.term.cursor.0, p.term.cursor.1),
+                        o => (p.term.screen_line().saturating_sub(o), 0),
+                    };
+                    p.selection.get_or_insert(Select {
+                        from: at,
+                        to: at,
+                        block: false,
+                    });
+                    p.marking = true;
                 }
                 win.invalidate();
             }
@@ -1051,6 +1126,22 @@ impl App {
                 }
             }
             Cmd::Export => self.export(),
+            Cmd::OpenFolder => {
+                let Some(folder) = here.filter(|f| windows_path(f)) else {
+                    return false;
+                };
+                // Looked at on a thread: a share that is gone keeps Windows quiet for 20 s.
+                let _ = std::thread::Builder::new()
+                    .name("folder".into())
+                    .spawn(move || {
+                        let files = crow_win32::filesapp::companion("crowshell-files.exe");
+                        if let Some(files) = files
+                            && std::path::Path::new(&folder).is_dir()
+                        {
+                            let _ = std::process::Command::new(files).arg(folder).spawn();
+                        }
+                    });
+            }
         }
         true
     }
@@ -1065,6 +1156,13 @@ impl App {
             },
             None => What::Profile(self.model.usual()),
         }
+    }
+
+    /// Whether a new pane goes beside the active one rather than below it: where there is
+    /// more room.
+    fn wider(&self) -> bool {
+        let pane = self.model.pane().and_then(|p| self.model.place_of(p.id));
+        pane.is_none_or(|r| r.w > r.h * 1.4)
     }
 
     fn split(&mut self, win: Win, beside: bool, what: What, folder: Option<String>) {
@@ -1123,6 +1221,10 @@ impl App {
         if vk == VK_F4 && k.alt {
             return false;
         }
+        if !k.alt && self.mark_key(win, vk, mods) {
+            self.skip_char = true;
+            return true;
+        }
         if !k.alt_gr
             && let Some(c) = cmds::of_keys(vk, k.ctrl, k.shift, k.alt)
             && self.run(win, c)
@@ -1159,6 +1261,50 @@ impl App {
         self.skip_char = matches!(vk, 0x08 | 0x1B | 0x09 | 0x0D | VK_SPACE);
         self.send(win, &b);
         true
+    }
+
+    /// A key in mark mode; whether it was taken. Moves go to the selection's end (and its start,
+    /// without Shift), Enter copies, Esc leaves; what is typed leaves and goes to the program.
+    fn mark_key(&mut self, win: Win, vk: u16, m: Mods) -> bool {
+        let Some(p) = self.model.pane_mut().filter(|p| p.marking) else {
+            return false;
+        };
+        let Some(s) = p.selection.as_mut() else {
+            p.marking = false;
+            return false;
+        };
+        if let Some(to) = mark::of_key(vk, m.ctrl).map(|mv| mark::moved(&p.term, s.to, mv)) {
+            s.to = to;
+            if !m.shift {
+                s.from = to;
+            }
+            p.show_line(to.0);
+            win.invalidate();
+            return true;
+        }
+        match vk {
+            v if v == VK_RETURN.0 => {
+                self.copy(win);
+                if let Some(p) = self.model.pane_mut() {
+                    (p.selection, p.marking) = (None, false);
+                }
+                win.invalidate();
+                true
+            }
+            v if v == VK_ESCAPE.0 => {
+                (p.selection, p.marking) = (None, false);
+                win.invalidate();
+                true
+            }
+            // Shift, Ctrl and Alt alone change nothing; with Ctrl, a command may be meant.
+            0x10..=0x12 => true,
+            _ if m.ctrl => false,
+            _ => {
+                (p.selection, p.marking) = (None, false);
+                win.invalidate();
+                false
+            }
+        }
     }
 
     /// Tells ConPTY of a key as it asked to be told: with all there is to it.
@@ -1295,7 +1441,7 @@ impl App {
     /// The pane under a point.
     fn pane_at(&self, x: f32, y: f32) -> Option<usize> {
         match self.model.hit(x, y) {
-            Some(Hit::Grid(id)) => Some(id),
+            Some(Hit::Grid(id) | Hit::Bar(id) | Hit::Back(id)) => Some(id),
             _ => None,
         }
     }
@@ -1350,6 +1496,19 @@ impl App {
                 self.focus_pane(win, id);
                 self.press_in(win, m, id, x, y);
             }
+            Some(Hit::Back(id)) => {
+                if let Some(p) = self.model.pane_of_mut(id) {
+                    p.offset = 0;
+                }
+                self.model.hover = None;
+                win.invalidate();
+            }
+            Some(Hit::Bar(id)) => {
+                self.focus_pane(win, id);
+                self.drag = Drag::Bar(id);
+                win.set_capture();
+                self.bar_to(win, id, y);
+            }
             // Caption buttons arrive as non-client messages.
             Some(Hit::Minimize | Hit::Maximize | Hit::CloseWindow) | None => {}
         }
@@ -1368,6 +1527,7 @@ impl App {
         let Some(p) = self.model.pane_of_mut(id) else {
             return;
         };
+        p.marking = false;
         if mods.ctrl
             && let Some((_, _, uri)) = find::link(&p.term, at)
         {
@@ -1460,6 +1620,10 @@ impl App {
                 }
             }
             Drag::Link(_) => {}
+            Drag::Bar(id) => {
+                let id = *id;
+                self.bar_to(win, id, y);
+            }
             Drag::None => {
                 let hit = self.model.hit(x, y);
                 if hit != self.model.hover {
@@ -1478,6 +1642,22 @@ impl App {
                     self.look_for_link(win, msg::key_down(VK_CONTROL));
                 }
             }
+        }
+    }
+
+    /// Scrolls a pane as far back as its bar was dragged.
+    fn bar_to(&mut self, win: Win, id: usize, y: f32) {
+        let Some(place) = self.model.place_of(id) else {
+            return;
+        };
+        let Some(p) = self.model.pane_of_mut(id) else {
+            return;
+        };
+        let back = p.term.back();
+        let offset = model::offset_at(scroll_track(place), back, p.term.size().1, y);
+        if offset != p.offset {
+            p.offset = offset;
+            win.invalidate();
         }
     }
 
@@ -1523,7 +1703,7 @@ impl App {
                     self.open_link(&uri);
                 }
             }
-            Drag::Divider(_) | Drag::Tab(..) => {}
+            Drag::Divider(_) | Drag::Tab(..) | Drag::Bar(_) => {}
         }
         win.release_capture();
     }
@@ -1734,7 +1914,9 @@ impl App {
         }
     }
 
-    /// `CROWSHELL_SNAPSHOT_OVER=palette|find:text|name|ask|split|tabs`: what a snapshot shows.
+    /// `CROWSHELL_SNAPSHOT_OVER=palette|find:text|name|ask|split|tabs|mark|do:words`: what a
+    /// snapshot shows (`mark`: mark mode, two lines up and to their start selected with Shift;
+    /// `do:`, the palette's command with these words, run once the command has run).
     fn pose(&mut self, win: Win, what: &str) {
         for what in what.split(',') {
             match what.split_once(':').unwrap_or((what, "")) {
@@ -1769,6 +1951,8 @@ impl App {
                     self.switch(win, 0);
                 }
                 ("full", _) => self.model.fullscreen = true,
+                // Once the command has run (`take_snapshot`).
+                ("mark" | "do", _) => {}
                 _ => {}
             }
         }
@@ -1782,6 +1966,25 @@ impl App {
         }
         if matches!(self.model.over, Over::Find(_)) {
             self.model.search();
+        }
+        let over = std::env::var("CROWSHELL_SNAPSHOT_OVER").unwrap_or_default();
+        // `do:words`: the palette's first command with those words, once the command has run.
+        for words in over.split(',').filter_map(|w| w.strip_prefix("do:")) {
+            let all = cmds::all(&self.model.profiles);
+            if let Some(&i) = cmds::matching(&all, words).first() {
+                self.run(win, all[i].0);
+            }
+        }
+        if over.split(',').any(|w| w == "mark") {
+            self.run(win, Cmd::Mark);
+            let shift = Mods {
+                shift: true,
+                alt: false,
+                ctrl: false,
+            };
+            for vk in [VK_UP.0, VK_UP.0, VK_HOME.0] {
+                self.mark_key(win, vk, shift);
+            }
         }
         if let Some(path) = self.model.snapshot.clone() {
             let d = std::env::var("CROWSHELL_SNAPSHOT_DPI")
@@ -2240,6 +2443,12 @@ fn select((from, to): (At, At)) -> Select {
     }
 }
 
+/// A folder of Windows' ("C:\\x", "\\\\server\\share"), not one inside WSL ("/home").
+fn windows_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || p.starts_with("\\\\")
+}
+
 /// The paths of files that were dropped, as they are typed.
 fn dropped(files: &[std::path::PathBuf], wsl: bool) -> String {
     let text = files.iter().map(|f| {
@@ -2284,6 +2493,16 @@ fn create_menu() -> crow_win32::Result<(Window, WindowClass, menu::Mailbox)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folders_of_windows_are_told_from_others() {
+        assert!(windows_path("C:\\Users"));
+        assert!(windows_path("d:"));
+        assert!(windows_path("\\\\server\\share"));
+        assert!(!windows_path("/home/me"));
+        assert!(!windows_path("~"));
+        assert!(!windows_path(""));
+    }
 
     #[test]
     fn dropped_files_are_typed() {
