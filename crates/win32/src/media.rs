@@ -47,6 +47,38 @@ enum Cmd {
 const TRIES: u32 = 20;
 const RETRY: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// How long an answer of a media session's is waited for: an app whose session never answers
+/// would hold the thread that asked for good.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Waits for a WinRT operation for as long as [`PATIENCE`] at most, and gives it up after that.
+/// For worker threads only (it sleeps in short steps while it waits).
+/// <https://learn.microsoft.com/en-us/uwp/api/windows.foundation.iasyncinfo>
+macro_rules! within {
+    ($op:expr) => {{
+        let op = $op;
+        let end = std::time::Instant::now() + PATIENCE;
+        loop {
+            // AsyncStatus: 0 started, 1 completed, 2 canceled, 3 error.
+            match op.Status().map(|s| s.0) {
+                Ok(1) => break op.GetResults(),
+                Ok(0) if std::time::Instant::now() < end => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                Ok(0) => {
+                    let _ = op.Cancel();
+                    break Err(windows::core::Error::new(
+                        windows::Win32::Foundation::E_ABORT,
+                        "the media session didn't answer",
+                    ));
+                }
+                Ok(_) => break op.GetResults(),
+                Err(e) => break Err(e),
+            }
+        }
+    }};
+}
+
 /// Handle to the media worker, which ends when this is dropped.
 pub struct Media {
     tx: Sender<Cmd>,
@@ -135,7 +167,7 @@ fn worker(
     let _com = crate::com::init_mta();
     let mut tries = 0;
     let manager = loop {
-        let e = match Manager::RequestAsync().and_then(|op| op.join()) {
+        let e = match Manager::RequestAsync().and_then(|op| within!(op)) {
             Ok(m) => break m,
             Err(e) => e,
         };
@@ -169,7 +201,7 @@ fn worker(
                 Cmd::Refresh | Cmd::Quit => None,
             };
             if let Some(op) = op {
-                let _ = op.join();
+                let _ = within!(op);
             }
         }
         let current = manager.GetCurrentSession().ok();
@@ -217,17 +249,17 @@ fn worker(
 fn cover(r: &IRandomAccessStreamReference) -> windows::core::Result<Vec<u8>> {
     /// Larger than any cover should be.
     const MAX: u64 = 16 * 1024 * 1024;
-    let stream = r.OpenReadAsync()?.join()?;
+    let stream = within!(r.OpenReadAsync()?)?;
     let n = stream.Size()?.min(MAX) as u32;
     let reader = DataReader::CreateDataReader(&stream)?;
-    let n = reader.LoadAsync(n)?.join()?;
+    let n = within!(reader.LoadAsync(n)?)?;
     let mut bytes = vec![0u8; n as usize];
     reader.ReadBytes(&mut bytes)?;
     Ok(bytes)
 }
 
 fn read(s: &Session, covers: bool) -> Option<NowPlaying> {
-    let props = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
+    let props = within!(s.TryGetMediaPropertiesAsync().ok()?).ok()?;
     let title = props.Title().ok()?.to_string_lossy();
     if title.is_empty() {
         return None;
@@ -254,8 +286,8 @@ fn read(s: &Session, covers: bool) -> Option<NowPlaying> {
     })
 }
 
-/// Reads what is playing once, blocking (for snapshots).
+/// Reads what is playing once, blocking for a few seconds at most (for snapshots).
 pub fn peek() -> Option<NowPlaying> {
-    let manager = Manager::RequestAsync().ok()?.join().ok()?;
+    let manager = within!(Manager::RequestAsync().ok()?).ok()?;
     read(&manager.GetCurrentSession().ok()?, true)
 }

@@ -16,12 +16,17 @@ and replaced; the old copy is deleted at the next install.
 .EXAMPLE
 .\scripts\install.ps1               # build, install, start at sign-in, switch the dock
 .\scripts\install.ps1 -NoBuild      # install what is already in target\release
+.\install.ps1 -From .\bin -Settings .\settings   # from a setup made by scripts\make-setup.ps1
 .\scripts\install.ps1 -Uninstall    # remove the sign-in entry, shortcuts and files
 #>
 param(
     [switch]$Uninstall,
     [switch]$NoBuild,
-    [switch]$NoStart
+    [switch]$NoStart,
+    # A folder with the programs already built (a setup for another PC): nothing is built.
+    [string]$From,
+    # A folder with settings to take (settings.ini): what is there already is kept beside it.
+    [string]$Settings
 )
 $ErrorActionPreference = 'Stop'
 
@@ -154,6 +159,7 @@ if ($Uninstall) {
 
 # Built before the dock is closed: a build that fails leaves everything running.
 
+if ($From) { $NoBuild = $true }
 if (-not $NoBuild) {
     Write-Host 'Building the release...'
     Push-Location $repo
@@ -170,7 +176,7 @@ if (-not $NoBuild) {
         Pop-Location
     }
 }
-$release = Join-Path $repo 'target\release'
+$release = if ($From) { (Resolve-Path $From).Path } else { Join-Path $repo 'target\release' }
 foreach ($a in $apps) {
     if (-not (Test-Path (Join-Path $release "$a.exe"))) { throw "$a.exe is not built in $release" }
 }
@@ -180,6 +186,24 @@ foreach ($a in $apps) {
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 foreach ($a in $apps) {
     Copy-Item (Join-Path $release "$a.exe") (Join-Path $dest "$a.exe.new") -Force
+    # Unpacked from a download, they carry its mark: the user chose to install them.
+    if ($From) { Unblock-File (Join-Path $dest "$a.exe.new") -ErrorAction SilentlyContinue }
+}
+
+# Settings brought along: taken before the dock starts, so that it starts with them. What was
+# there is kept beside them.
+if ($Settings) {
+    $own = Join-Path $env:LOCALAPPDATA 'CrowShell'
+    New-Item -ItemType Directory -Force -Path $own | Out-Null
+    foreach ($f in Get-ChildItem $Settings -File) {
+        $there = Join-Path $own $f.Name
+        if (Test-Path $there) {
+            Copy-Item $there "$there.before-setup" -Force
+        }
+        Copy-Item $f.FullName $there -Force
+        Unblock-File $there -ErrorAction SilentlyContinue
+        Write-Host "Settings: $($f.Name)"
+    }
 }
 
 # Started through WMI (Win32_Process.Create), not as a child of this shell: a terminal
