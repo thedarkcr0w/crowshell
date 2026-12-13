@@ -301,7 +301,8 @@ impl Renderer {
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default();
-        let tmp = path.with_extension(format!("{ext}.new"));
+        // Beside it, by a name of its own: a file of the user's called so is not written over.
+        let tmp = crow_win32::saving::spare(path).ok_or_else(crow_win32::Error::empty)?;
         // What could not be written whole goes again, and the file there stays as it was.
         let write = || -> Result<()> {
             let name = crow_win32::wide(&tmp.to_string_lossy());
@@ -314,7 +315,8 @@ impl Renderer {
             };
             self.encode_into(&stream, &ext, p)
         };
-        let done = write().and_then(|()| Ok(std::fs::rename(&tmp, path)?));
+        // When the disk has it all, keeping what Windows knows of the file that was there.
+        let done = write().and_then(|()| Ok(crow_win32::saving::put(&tmp, path)?));
         if done.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -783,7 +785,16 @@ mod tests {
             let back = r.decode_photo(&f.to_string_lossy(), (100, 100), 0).unwrap();
             assert_eq!(back.pixels.data, all.data, "{}", f.display());
         }
-        for f in [path.clone(), jpg, tif, gif] {
+        // Over a picture of the user's: a file of theirs by the name it used to be written by
+        // first stays, and so does when the picture was made.
+        let theirs = path.with_extension("png.new");
+        std::fs::write(&theirs, b"the user's").unwrap();
+        let made = std::fs::metadata(&path).unwrap().created().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        r.save_picture(&path, &all).unwrap();
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"the user's");
+        assert_eq!(std::fs::metadata(&path).unwrap().created().unwrap(), made);
+        for f in [path.clone(), jpg, tif, gif, theirs] {
             let _ = std::fs::remove_file(f);
         }
         // What JPEG can't hold is not saved, and leaves nothing behind.
@@ -794,7 +805,13 @@ mod tests {
         };
         let jpg = path.with_extension("wide.jpg");
         assert!(r.save_picture(&jpg, &wide).is_err());
-        assert!(!jpg.exists() && !jpg.with_extension("jpg.new").exists());
+        assert!(!jpg.exists());
+        let beside = |e: std::fs::DirEntry| {
+            let name = jpg.file_name().unwrap().to_string_lossy().into_owned();
+            e.file_name().to_string_lossy().starts_with(&name)
+        };
+        let dir = std::fs::read_dir(std::env::temp_dir()).unwrap();
+        assert!(!dir.flatten().any(beside));
         let big = r.resized(&all, 8, 6, false).unwrap();
         assert_eq!((big.width, big.height, big.data.len()), (8, 6, 192));
         assert_eq!(&big.data[..4], &[1, 2, 3, 255]);

@@ -30,7 +30,7 @@ mod number;
 mod stats;
 mod units;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crow_render::{
@@ -222,6 +222,9 @@ impl Fonts {
 }
 
 struct Calc {
+    /// Its file was read, or there was none: it may be written. (Not when it is there and
+    /// could not be read: the history, memory and numbers in it would be lost.)
+    keep: bool,
     fonts: Fonts,
     mode: Mode,
     field: Field,
@@ -327,6 +330,7 @@ impl Calc {
         let d = today();
         let (y, m, day) = (d.y, d.m as i32, d.d as i32);
         Ok(Self {
+            keep: true,
             fonts: Fonts::new(r)?,
             mode: Mode::Standard,
             field: Field::default(),
@@ -429,12 +433,33 @@ impl Calc {
         s
     }
 
+    /// Reads what was kept: a letter that is damaged costs its line, not the others.
+    fn read_kept(&mut self, p: &Path) {
+        match std::fs::read(p) {
+            Ok(b) => self.load(&String::from_utf8_lossy(&b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!("{}: {e}", p.display());
+                self.keep = false;
+            }
+        }
+    }
+
     fn save(&self) {
-        let Some(p) = Self::file() else { return };
+        if let Some(p) = Self::file() {
+            self.save_to(&p);
+        }
+    }
+
+    /// By way of a file beside it: a write cut short leaves the one that was there.
+    fn save_to(&self, p: &Path) {
+        if !self.keep {
+            return;
+        }
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Err(e) = std::fs::write(&p, self.to_text()) {
+        if let Err(e) = crow_win32::saving::whole_with(p, self.to_text().as_bytes()) {
             eprintln!("{}: {e}", p.display());
         }
     }
@@ -2370,10 +2395,8 @@ fn main() -> ExitCode {
         if let Some(out) = shot {
             return snapshot(&out, &mut c, &r, &args);
         }
-        if let Some(p) = Calc::file()
-            && let Ok(s) = std::fs::read_to_string(p)
-        {
-            c.load(&s);
+        if let Some(p) = Calc::file() {
+            c.read_kept(&p);
         }
         if let Some(m) = args.first().and_then(|a| Mode::by_name(a)) {
             c.mode = m;
@@ -2426,6 +2449,41 @@ mod tests {
     fn calc() -> Calc {
         let _com = crow_win32::com::init_sta();
         Calc::new(&Renderer::new().unwrap()).unwrap()
+    }
+
+    /// The history is not lost to a file another program holds when Calculator starts, nor
+    /// to a damaged letter in it.
+    #[test]
+    fn what_was_kept_is_not_lost() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("crow-calc-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("calculator");
+        let mut c = calc();
+        type_in(&mut c, "2*21=");
+        c.save_to(&f);
+        let mut b = std::fs::read(&f).unwrap();
+        b.extend(b"past=\xC3\t1\n");
+        std::fs::write(&f, &b).unwrap();
+        let mut back = calc();
+        back.read_kept(&f);
+        assert!(
+            back.history.iter().any(|(_, r)| r == "42"),
+            "{:?}",
+            back.history
+        );
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&f)
+            .unwrap();
+        let mut other = calc();
+        other.read_kept(&f);
+        drop(held);
+        type_in(&mut other, "1+1=");
+        other.save_to(&f);
+        assert_eq!(std::fs::read(&f).unwrap(), b);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn type_in(c: &mut Calc, s: &str) {

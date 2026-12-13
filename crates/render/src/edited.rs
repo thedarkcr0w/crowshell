@@ -5,7 +5,7 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/wincodecsdk/nn-wincodecsdk-iwicmetadatablockwriter>
 //! - <https://learn.microsoft.com/en-us/windows/win32/wic/-wic-creating-encoder#encoder-options-usage>
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use windows::Win32::Foundation::{E_ACCESSDENIED, GENERIC_WRITE};
 use windows::Win32::Graphics::Imaging::{
@@ -63,14 +63,12 @@ impl Renderer {
             let text = "the file has several pages, and only this one would be left";
             return Err(crow_win32::Error::new(E_ACCESSDENIED, text));
         }
-        let mut name = to.as_os_str().to_owned();
-        name.push(".new");
-        let tmp = PathBuf::from(name);
+        let tmp = crow_win32::saving::spare(to).ok_or_else(crow_win32::Error::empty)?;
         // What can't be taken over is no reason not to save the picture.
         let done = self
             .write_edited(Some(from), &tmp, kind, p)
             .or_else(|_| self.write_edited(None, &tmp, kind, p))
-            .and_then(|()| Ok(std::fs::rename(&tmp, to)?));
+            .and_then(|()| Ok(crow_win32::saving::put(&tmp, to)?));
         if done.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }

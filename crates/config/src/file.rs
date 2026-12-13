@@ -64,7 +64,14 @@ pub(crate) fn save(p: &Path, text: &str) -> Result<()> {
     // Of its own: another program may be saving, too.
     let n = N.fetch_add(1, Ordering::Relaxed);
     let new = p.with_extension(format!("{}-{n}.tmp", std::process::id()));
-    let done = std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, p));
+    // On the disk before it takes the old one's place: or a power failure could leave the
+    // name pointing at a file that was never written (zeros, or nothing).
+    let write = || -> Result<()> {
+        let mut f = std::fs::File::create(&new)?;
+        std::io::Write::write_all(&mut f, text.as_bytes())?;
+        f.sync_all()
+    };
+    let done = write().and_then(|()| std::fs::rename(&new, p));
     if done.is_err() {
         let _ = std::fs::remove_file(&new);
     }
