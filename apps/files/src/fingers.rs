@@ -1715,3 +1715,178 @@ fn a_font_is_shown_by_its_preview_handler() {
     });
     h.end();
 }
+
+/// Where a field of the details strip is shown, its value; `star`: its star 1 to 5.
+fn field_at(app: &App, win: Win, name: &str, star: u32) -> (f32, f32) {
+    let f = &app.model.fields.list;
+    let i = f.iter().position(|f| f.d.name == name);
+    let i = i.unwrap_or_else(|| panic!("no {name} in {f:#?}"));
+    let cells = app.model.strip_cells(App::size(win));
+    let c = cells.into_iter().find(|c| c.field == Some(i));
+    let at = c.unwrap_or_else(|| panic!("{name} isn't shown")).at;
+    match star {
+        0 => (at.x + 3.0, at.y + 9.0),
+        n => (at.x + (n as f32 - 0.5) * crate::strip::STAR, at.y + 9.0),
+    }
+}
+
+/// A click posted from a check: it comes before the next step.
+fn click_now(win: Win, (x, y): (f32, f32)) {
+    let d = win.dpi();
+    let (x, y) = (dpi::to_px(x, d) as isize, dpi::to_px(y, d) as isize);
+    win.post(WM_LBUTTONDOWN, 1, y << 16 | x & 0xFFFF);
+    win.post(WM_LBUTTONUP, 0, y << 16 | x & 0xFFFF);
+}
+
+/// What the file says, as Windows reads it.
+fn said(path: &std::path::Path, name: &str) -> crow_win32::details::Detail {
+    let all = crow_win32::details::read(path).unwrap();
+    all.into_iter().find(|d| d.name == name).unwrap()
+}
+
+/// The strip has read what is selected, and written what it was told to.
+fn settled(app: &mut App) -> bool {
+    // (What painting does: the window is never shown.)
+    app.model.update_preview(96);
+    app.model.update_fields();
+    let f = &app.model.fields;
+    !f.reading && f.saving == 0 && !f.list.is_empty()
+}
+
+#[test]
+fn details_are_changed_in_the_strip() {
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("strip-fields", &["a.mp3", "b.mp3"]);
+    let (a, b) = (h.dir.join("a.mp3"), h.dir.join("b.mp3"));
+    for p in [&a, &b] {
+        std::fs::write(p, crate::fields::song()).unwrap();
+    }
+    h.look(|app, _| app.model.options.strip = true);
+    h.click(row(0));
+    h.until(settled);
+    // A click on the album, a new one typed, Enter.
+    h.look(|app, win| click_now(win, field_at(app, win, "System.Music.AlbumTitle", 0)));
+    h.look(|app, _| {
+        let e = app.model.fields.editing.as_ref().expect("typing");
+        assert_eq!(e.edit.copied(), "Sea songs");
+    });
+    h.text("Deep sea 😀");
+    h.key(VK_RETURN.0);
+    h.until(settled);
+    let at = a.clone();
+    h.look(move |app, _| {
+        assert!(app.model.fields.editing.is_none());
+        assert_eq!(said(&at, "System.Music.AlbumTitle").text, "Deep sea 😀");
+        assert!(app.model.note.is_none(), "{:?}", app.model.note);
+    });
+    // Esc: nothing changes.
+    h.look(|app, win| click_now(win, field_at(app, win, "System.Music.Artist", 0)));
+    h.text("Nope");
+    h.key(VK_ESCAPE.0);
+    h.until(settled);
+    let at = a.clone();
+    h.look(move |app, _| {
+        assert!(app.model.fields.editing.is_none());
+        assert_eq!(said(&at, "System.Music.Artist").text, "Ida; Ole");
+    });
+    // Not a number: said, and typing goes on.
+    h.look(|app, win| click_now(win, field_at(app, win, "System.Media.Year", 0)));
+    h.text("soon");
+    h.key(VK_RETURN.0);
+    h.look(|app, _| {
+        assert!(app.model.fields.editing.is_some());
+        let note = app.model.note.take().unwrap().0;
+        assert!(note.contains("whole number"), "{note}");
+    });
+    h.key(VK_ESCAPE.0);
+    // A click elsewhere keeps what was typed: in the file that was selected.
+    h.look(|app, win| click_now(win, field_at(app, win, "System.Music.Artist", 0)));
+    h.text("Sand; Sun");
+    h.click(row(1));
+    h.until(settled);
+    let (at, bt) = (a.clone(), b.clone());
+    h.look(move |app, _| {
+        assert_eq!(app.model.fields.of, std::slice::from_ref(&bt));
+        assert_eq!(said(&at, "System.Music.Artist").text, "Sand; Sun");
+        assert_eq!(said(&bt, "System.Music.Artist").text, "Ida; Ole");
+    });
+    // Four stars, and again: none.
+    h.look(|app, win| click_now(win, field_at(app, win, "System.Rating", 4)));
+    h.until(settled);
+    let bt = b.clone();
+    h.look(move |app, win| {
+        assert_eq!(said(&bt, "System.Rating").stars, 75);
+        click_now(win, field_at(app, win, "System.Rating", 4));
+    });
+    h.until(settled);
+    let bt = b.clone();
+    h.look(move |_, _| assert_eq!(said(&bt, "System.Rating").stars, 0));
+    // Both: what they have the same, and one year for both.
+    h.with(VK_CONTROL.0, b'A' as u16);
+    h.until(|app| settled(app) && app.model.fields.of.len() == 2);
+    h.look(|app, win| {
+        let artist = app
+            .model
+            .fields
+            .list
+            .iter()
+            .find(|f| f.d.name == "System.Music.Artist");
+        assert!(artist.unwrap().mixed, "Sand and Ida");
+        click_now(win, field_at(app, win, "System.Media.Year", 0));
+    });
+    h.text("1999");
+    h.key(VK_RETURN.0);
+    h.until(settled);
+    let (at, bt) = (a.clone(), b.clone());
+    h.look(move |_, _| {
+        assert_eq!(said(&at, "System.Media.Year").text, "1999");
+        assert_eq!(said(&bt, "System.Media.Year").text, "1999");
+        // The artists stay their own.
+        assert_eq!(said(&at, "System.Music.Artist").text, "Sand; Sun");
+    });
+    h.end();
+}
+
+#[test]
+fn a_file_in_use_is_left_whole_and_said() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let _com = crow_win32::com::init_ole().unwrap();
+    let h = Hands::new("strip-busy", &["a.mp3"]);
+    let a = h.dir.join("a.mp3");
+    std::fs::write(&a, crate::fields::song()).unwrap();
+    let before = std::fs::read(&a).unwrap();
+    h.look(|app, _| app.model.options.strip = true);
+    h.click(row(0));
+    h.until(settled);
+    let at = a.clone();
+    let open: std::rc::Rc<RefCell<Option<std::fs::File>>> = Default::default();
+    let held = open.clone();
+    h.look(move |app, win| {
+        // Others may read it, as a player does, but not write.
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&at);
+        *held.borrow_mut() = Some(f.unwrap());
+        click_now(win, field_at(app, win, "System.Music.AlbumTitle", 0));
+    });
+    h.text("Busy");
+    h.key(VK_RETURN.0);
+    h.until(settled);
+    let at = a.clone();
+    h.look(move |app, _| {
+        open.borrow_mut().take();
+        let note = app.model.note.take().unwrap().0;
+        assert!(note.contains("another program has it open"), "{note}");
+        assert_eq!(std::fs::read(&at).unwrap(), before);
+        // What is shown is what the file says.
+        let album = app
+            .model
+            .fields
+            .list
+            .iter()
+            .find(|f| f.d.name == "System.Music.AlbumTitle");
+        assert_eq!(album.unwrap().shown(), "Sea songs");
+    });
+    h.end();
+}

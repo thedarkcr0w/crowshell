@@ -49,6 +49,7 @@ pub mod defaults;
 pub mod defender;
 pub mod desktop_host;
 pub mod desktop_icons;
+pub mod details;
 pub mod developer;
 pub mod devices;
 pub mod diskcleanup;
