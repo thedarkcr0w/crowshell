@@ -175,6 +175,7 @@ mod tools_page;
 mod trouble_page;
 mod typing_page;
 mod update_page;
+mod usbscreen_page;
 mod users_page;
 mod vpn_page;
 mod when;
@@ -209,7 +210,7 @@ const NAV_Y: f32 = 94.0;
 const TITLE_H: f32 = 44.0;
 const FOUND_ROW: f32 = 46.0;
 
-const SECTIONS: [(char, &str); 65] = [
+const SECTIONS: [(char, &str); 66] = [
     ('\u{E7F8}', "System"),
     ('\u{E7F4}', "Display"),
     ('\u{E706}', "Night light"),
@@ -275,6 +276,7 @@ const SECTIONS: [(char, &str); 65] = [
     ('\u{E81C}', "Older programs"),
     ('\u{E756}', "Terminal"),
     ('\u{E945}', "Power plan maker"), // not in the sidebar: from "Power"
+    ('\u{E7F4}', "USB screens"),
 ];
 
 const SEC_SYSTEM: usize = 0;
@@ -342,6 +344,7 @@ const SEC_TOOLS: usize = 61;
 const SEC_OLD: usize = 62;
 const SEC_TERMINAL: usize = 63;
 const SEC_PLANS: usize = 64;
+const SEC_USBSCREEN: usize = 65;
 const TIMER_DISARM: usize = 1;
 /// For a page that changes by itself while it is looked at ([`page::Page::tick`]): a countdown,
 /// a microphone's level. Set by the page, killed as soon as no page needs it.
@@ -869,6 +872,7 @@ impl Model {
             SEC_OLD => list(r, compat_page::CompatPage::new(win)),
             SEC_TERMINAL => list(r, terminal_page::TerminalPage::new(r, win)),
             SEC_PLANS => Some(Box::new(plans_page::PlansPage::new(r, win).ok()?)),
+            SEC_USBSCREEN => Some(Box::new(usbscreen_page::UsbScreenPage::new(r, win).ok()?)),
             _ => None,
         }
     }

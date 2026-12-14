@@ -100,7 +100,7 @@ pub struct Shared {
 }
 
 impl Shared {
-    fn new(store: Store) -> crow_win32::Result<Self> {
+    pub(crate) fn new(store: Store) -> crow_win32::Result<Self> {
         Ok(Self {
             kit: Kit::new()?,
             store: RefCell::new(store),

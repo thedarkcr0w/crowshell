@@ -30,6 +30,7 @@ mod fuzz;
 mod gauge;
 pub mod glass;
 mod image;
+pub mod jpeg;
 pub mod kept;
 mod layered;
 mod layout;

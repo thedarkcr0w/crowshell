@@ -20,6 +20,7 @@ pub mod power;
 pub mod saver;
 pub mod snip;
 pub mod trayapps;
+pub mod usbscreen;
 pub mod zones;
 
 use std::path::PathBuf;
@@ -1447,5 +1448,12 @@ mod damaged {
         all(&[&text], colors::Colors::parse, |t| t.to_text());
         let text = "A = 0,0,2500,10000; 2500,0,7500,5000\nB = 0,0,10000,5000\n";
         all(&[text], zones::Zones::parse, |t| t.to_text());
+        let mut u = usbscreen::UsbScreens::default();
+        u.get_mut("202551DDCA23").on = true;
+        u.get_mut("X").turn = Some(90);
+        let text = u.to_text();
+        all(&[&text], usbscreen::UsbScreens::parse, |t| t.to_text());
+        let text = "A.name = bar\nA.turn = 180\nA.status = Showing\nA.trouble = false\n";
+        all(&[text], usbscreen::State::parse, |t| t.to_text());
     }
 }

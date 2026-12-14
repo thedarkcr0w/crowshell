@@ -1126,6 +1126,14 @@ impl App {
         {
             eprintln!("lighting not started: {e}");
         }
+        // Gadgets on USB screens (Thermalright's bar), when one is on in Settings: a process
+        // of its own, which speaks to the screen; none of that is in the dock.
+        if crow_config::usbscreen::wanted()
+            && let Some(exe) = companion_path("crowshell-gadgets.exe")
+            && let Err(e) = crow_win32::shell::run(&exe, "--usb-screen")
+        {
+            eprintln!("USB screens not started: {e}");
+        }
         // The fans, as well: when one is to be kept at a speed or a curve, or one was left at
         // a speed by a process that died.
         start_fans(crow_fans::worker::needed);
