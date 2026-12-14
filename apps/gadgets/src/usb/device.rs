@@ -120,7 +120,11 @@ pub fn run<P: Port>(mut port: P, rx: Receiver<Ask>, resend: Duration, say: impl 
             Ok(Ask::Pause(p)) => {
                 d.paused = p;
                 if p {
-                    d.state(&say, "Resting while the display is off or the PC is locked", false);
+                    d.state(
+                        &say,
+                        "Resting while the display is off or the PC is locked",
+                        false,
+                    );
                 } else if d.session.is_some() {
                     d.send(&say);
                 } else {
@@ -132,7 +136,11 @@ pub fn run<P: Port>(mut port: P, rx: Receiver<Ask>, resend: Duration, say: impl 
                     if !port.here() {
                         d.session = None;
                         d.retry = None;
-                        d.state(&say, "Unplugged: it is drawn on again when it comes back", false);
+                        d.state(
+                            &say,
+                            "Unplugged: it is drawn on again when it comes back",
+                            false,
+                        );
                     }
                 } else if d.retry.is_none() && port.here() {
                     d.tries = 0;
@@ -176,7 +184,11 @@ impl<L: Link> Device<L> {
 
     fn later(&mut self) {
         self.tries += 1;
-        let after = if self.tries <= 1 { FIRST_TRY } else { NEXT_TRIES };
+        let after = if self.tries <= 1 {
+            FIRST_TRY
+        } else {
+            NEXT_TRIES
+        };
         self.retry = Some(Instant::now() + after);
     }
 
@@ -321,7 +333,9 @@ mod tests {
     #[test]
     fn greets_then_shows_the_newest_picture() {
         let wire = Rc::new(RefCell::new(Wire::default()));
-        wire.borrow_mut().answers.extend([reply(), vec![1], vec![1]]);
+        wire.borrow_mut()
+            .answers
+            .extend([reply(), vec![1], vec![1]]);
         let pic = Arc::new(vec![7u8; 1000]);
         let said = run_with(&wire, vec![Ask::Frame(pic.clone()), Ask::Frame(pic)]);
         let w = wire.borrow();
@@ -345,7 +359,10 @@ mod tests {
         let w = wire.borrow();
         assert_eq!(w.opened, 1);
         assert_eq!(w.sent.len(), 1 + 5);
-        assert!(said.iter().any(|s| matches!(s, Said::State(t, true) if t.contains("opened again"))));
+        assert!(
+            said.iter()
+                .any(|s| matches!(s, Said::State(t, true) if t.contains("opened again")))
+        );
         assert!(matches!(said.last(), Some(Said::State(t, false)) if t.starts_with("Resting")));
     }
 

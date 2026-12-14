@@ -104,7 +104,10 @@ pub fn check(b: &[u8]) -> Result<(), Refused> {
                 return Err(Refused::Length(b.len()));
             }
             let rest = b[2..8].iter().chain(&b[9..]);
-            rest.clone().all(|&x| x == 0).then_some(()).ok_or(Refused::Header)
+            rest.clone()
+                .all(|&x| x == 0)
+                .then_some(())
+                .ok_or(Refused::Header)
         }
         (0x01, 0xFF) => check_chunks(b),
         (x, y) => Err(Refused::Kind(x, y)),
@@ -116,7 +119,7 @@ fn u16_at(b: &[u8], at: usize) -> usize {
 }
 
 fn check_chunks(b: &[u8]) -> Result<(), Refused> {
-    if b.len() % PACKET != 0 || b.len() > WRITE {
+    if !b.len().is_multiple_of(PACKET) || b.len() > WRITE {
         return Err(Refused::Length(b.len()));
     }
     let mut padding = false;
@@ -442,7 +445,6 @@ pub fn dim(bgra: &mut [u8], percent: u32) {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,7 +550,11 @@ mod tests {
             .collect();
         assert_eq!(back, j);
         assert!(buf[3 * PACKET..].iter().all(|&b| b == 0));
-        assert!(buf[2 * PACKET + HEADER + 8..3 * PACKET].iter().all(|&b| b == 0));
+        assert!(
+            buf[2 * PACKET + HEADER + 8..3 * PACKET]
+                .iter()
+                .all(|&b| b == 0)
+        );
     }
 
     #[test]
@@ -581,7 +587,10 @@ mod tests {
     fn a_whole_number_of_chunks_ends_with_a_full_one() {
         for n in [1, 4, 5] {
             let buf = chunks(&jpeg(n * DATA)).unwrap();
-            assert_eq!(u32::from_le_bytes(buf[2..6].try_into().unwrap()) as usize, n * DATA);
+            assert_eq!(
+                u32::from_le_bytes(buf[2..6].try_into().unwrap()) as usize,
+                n * DATA
+            );
             assert_eq!(u16_at(&buf, 9), n);
             let last = &buf[(n - 1) * PACKET..n * PACKET];
             assert_eq!(u16_at(last, 6), DATA);
@@ -619,7 +628,13 @@ mod tests {
             assert!(Checked::new(&c).is_err(), "later {cmd}");
         }
         // Other kinds, and first bytes that differ.
-        for (a, b) in [(0x01, 0xFE), (0x02, 0x00), (0x03, 0xFF), (0xFF, 0x01), (0, 0)] {
+        for (a, b) in [
+            (0x01, 0xFE),
+            (0x02, 0x00),
+            (0x03, 0xFF),
+            (0xFF, 0x01),
+            (0, 0),
+        ] {
             let mut h = handshake();
             (h[0], h[1]) = (a, b);
             assert!(Checked::new(&h).is_err(), "{a:02x} {b:02x}");
@@ -705,20 +720,23 @@ mod tests {
         fake.answers.push_back(ack());
         let mut s = Session::start(fake).unwrap();
         assert_eq!(s.said().model, 1);
-        assert_eq!(s.show(&jpeg(5000)).unwrap(), true);
+        assert!(s.show(&jpeg(5000)).unwrap());
         let sent = &s.link().sent;
         assert_eq!(sent[0], handshake());
         // 5000 bytes: 11 chunks, 12 with padding: one write of 4096, one of 2048.
-        assert_eq!(sent[1..].iter().map(Vec::len).collect::<Vec<_>>(), [4096, 2048]);
+        assert_eq!(
+            sent[1..].iter().map(Vec::len).collect::<Vec<_>>(),
+            [4096, 2048]
+        );
         // An answer in between counts the misses from nothing again.
         for _ in 0..MISSES - 1 {
-            assert_eq!(s.show(&jpeg(100)).unwrap(), false);
+            assert!(!s.show(&jpeg(100)).unwrap());
         }
         s.link().answers.push_back(vec![9]); // any answer counts, as in InfoPanel
         assert!(s.show(&jpeg(100)).unwrap());
         // Then five without: the screen is to be opened again.
         for _ in 0..MISSES - 1 {
-            assert_eq!(s.show(&jpeg(100)).unwrap(), false);
+            assert!(!s.show(&jpeg(100)).unwrap());
         }
         assert!(matches!(s.show(&jpeg(100)), Err(Trouble::Silent)));
     }

@@ -34,14 +34,14 @@ use windows::Win32::Devices::Usb::{
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE,
 };
-use windows::Win32::System::IO::OVERLAPPED;
-use windows::Win32::System::Threading::CreateEventW;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+use windows::Win32::System::IO::OVERLAPPED;
 use windows::Win32::System::Registry::{
     HKEY, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegQueryValueExW,
 };
+use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{GUID, PCWSTR};
 
 use crate::usbscreen::{Checked, Link, PRODUCT_LY, VENDOR};
@@ -316,7 +316,11 @@ impl Screen {
 
     fn write(&mut self, what: Checked<'_>) -> crate::Result<()> {
         let b = what.bytes();
-        let ms = if b[0] == 0x02 { HELLO_WRITE_MS } else { WRITE_MS };
+        let ms = if b[0] == 0x02 {
+            HELLO_WRITE_MS
+        } else {
+            WRITE_MS
+        };
         self.wait(Some(ms), None)?;
         let mut sent = 0u32;
         // SAFETY: a live interface handle; the buffer and count outlive the call, which

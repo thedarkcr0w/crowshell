@@ -127,7 +127,8 @@ impl Rows {
 
     fn chosen(&self) -> Option<Shown> {
         let all = self.screens();
-        all.get(self.chosen.min(all.len().saturating_sub(1))).cloned()
+        all.get(self.chosen.min(all.len().saturating_sub(1)))
+            .cloned()
     }
 
     fn cfg(&self) -> Option<Screen> {
@@ -160,7 +161,10 @@ impl Rows {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status();
-            let png = ran.ok().filter(|s| s.success()).and_then(|_| std::fs::read(&out).ok());
+            let png = ran
+                .ok()
+                .filter(|s| s.success())
+                .and_then(|_| std::fs::read(&out).ok());
             let _ = std::fs::remove_file(&out);
             r.send(png);
         });
@@ -228,7 +232,11 @@ impl Rows {
             rows.push(Row::new(
                 '\u{E7F4}',
                 f.name,
-                format!("Found, not supported yet \u{b7} USB {} \u{b7} {}", f.ids(), f.serial),
+                format!(
+                    "Found, not supported yet \u{b7} USB {} \u{b7} {}",
+                    f.ids(),
+                    f.serial
+                ),
             ));
         }
         if rows.is_empty() {
@@ -385,12 +393,18 @@ impl Rows {
         let s = self.chosen()?;
         let on = self.all.get(&s.serial).on;
         if on && Signal::raise_named(usbscreen::TEST) {
-            return Some(("The test picture is on the screen for ten seconds.".into(), false));
+            return Some((
+                "The test picture is on the screen for ten seconds.".into(),
+                false,
+            ));
         }
         let exe = gadgets_exe()?;
         let args = format!("--usb-screen --test {}", s.serial);
         match crow_win32::shell::run(&exe.to_string_lossy(), &args) {
-            Ok(()) => Some(("The test picture is on the screen for ten seconds.".into(), false)),
+            Ok(()) => Some((
+                "The test picture is on the screen for ten seconds.".into(),
+                false,
+            )),
             Err(e) => Some((format!("Can't send it: {}", e.message()), true)),
         }
     }
@@ -453,13 +467,11 @@ impl Source for Rows {
     }
 
     fn groups(&mut self) -> Vec<Group> {
-        let mut groups = vec![
-            Group::new("USB screens", self.screen_rows()).about(
-                "Small screens that plug in by USB and are no display of Windows', such as \
+        let mut groups = vec![Group::new("USB screens", self.screen_rows()).about(
+            "Small screens that plug in by USB and are no display of Windows', such as \
                  Thermalright's Trofeo Vision bar. CrowShell draws gadgets on the ones that \
                  are on; close Thermalright's own app first.",
-            ),
-        ];
+        )];
         if let Some(cfg) = self.cfg() {
             groups.push(
                 Group::new("Gadgets on it", self.gadget_rows(&cfg))
@@ -545,11 +557,7 @@ impl Source for Rows {
                     }
                 });
             }
-            TEST => {
-                if self.armed.click(TEST, win) {
-                    return self.test();
-                }
-            }
+            TEST if self.armed.click(TEST, win) => return self.test(),
             _ => {}
         }
         None
@@ -703,11 +711,17 @@ mod tests {
 
     #[test]
     fn clicks_do_not_run_into_each_other() {
-        assert!(ON + MOST_SCREENS <= CHOOSE && CHOOSE + MOST_SCREENS <= TURN && TURN + 1 + TURNS.len() <= SHORT);
-        assert!(QUALITY + QUALITIES.len() <= RATE && RATE + RATES.len() <= RESEND);
-        assert!(RESEND + RESENDS.len() <= LAYOUT && LAYOUT + Layout::ALL.len() <= UP);
-        assert!(UP + MOST_GADGETS <= DOWN && DOWN + MOST_GADGETS <= REMOVE);
-        assert!(REMOVE + MOST_GADGETS <= ADD && ADD + CHOICES.len() <= TEST);
+        const {
+            assert!(
+                ON + MOST_SCREENS <= CHOOSE
+                    && CHOOSE + MOST_SCREENS <= TURN
+                    && TURN + 1 + TURNS.len() <= SHORT
+            );
+            assert!(QUALITY + QUALITIES.len() <= RATE && RATE + RATES.len() <= RESEND);
+            assert!(RESEND + RESENDS.len() <= LAYOUT && LAYOUT + Layout::ALL.len() <= UP);
+            assert!(UP + MOST_GADGETS <= DOWN && DOWN + MOST_GADGETS <= REMOVE);
+            assert!(REMOVE + MOST_GADGETS <= ADD && ADD + CHOICES.len() <= TEST);
+        }
     }
 
     #[test]

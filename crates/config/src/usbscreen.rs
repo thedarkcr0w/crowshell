@@ -60,7 +60,10 @@ impl Layout {
     ];
 
     fn key(self) -> &'static str {
-        Self::ALL.iter().find(|l| l.0 == self).map_or("equal", |l| l.1)
+        Self::ALL
+            .iter()
+            .find(|l| l.0 == self)
+            .map_or("equal", |l| l.1)
     }
 }
 
@@ -399,12 +402,18 @@ mod tests {
         let s = all.get("X1");
         assert!(!s.on);
         assert_eq!(s.turn, None);
-        assert_eq!((s.brightness, s.quality, s.rate, s.resend), (10, 100, 2, 1000));
+        assert_eq!(
+            (s.brightness, s.quality, s.rate, s.resend),
+            (10, 100, 2, 1000)
+        );
         assert_eq!(s.layout, Layout::Equal);
         assert_eq!(s.gadgets, ["cpu", "cpu", "gpu"]);
         assert_eq!(all.screens.len(), 1);
         let many = format!("X2.gadgets = {}", ["cpu"; 20].join(","));
-        assert_eq!(UsbScreens::parse(&many).get("X2").gadgets.len(), MOST_GADGETS);
+        assert_eq!(
+            UsbScreens::parse(&many).get("X2").gadgets.len(),
+            MOST_GADGETS
+        );
     }
 
     #[test]

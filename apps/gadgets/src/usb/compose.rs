@@ -2,8 +2,8 @@
 //! size the strip lets them be ([`places`]), and the test picture, which says which way up
 //! the screen is.
 
-use crow_render::{Canvas, Color, Pixels, Rect};
 use crow_config::usbscreen::Layout;
+use crow_render::{Canvas, Color, Pixels, Rect};
 
 use crate::gadget::{Gadget, Kit, Look, Type};
 
@@ -79,7 +79,10 @@ pub fn strip(kit: &Kit, gadgets: &[&dyn Gadget], layout: Layout, w: u32, h: u32)
     let sizes: Vec<(f32, f32)> = gadgets.iter().map(|g| g.size()).collect();
     let at = places(&sizes, layout, (w as f32, h as f32));
     let drawn = kit.r.pixels(w, h, 96, |c| {
-        c.fill_rect(Rect::new(0.0, 0.0, w as f32, h as f32), Color::rgba(0, 0, 0, 1.0));
+        c.fill_rect(
+            Rect::new(0.0, 0.0, w as f32, h as f32),
+            Color::rgba(0, 0, 0, 1.0),
+        );
         for (g, (x, y, s)) in gadgets.iter().zip(at) {
             c.moved(x, y, |c| {
                 c.scaled((0.0, 0.0), (s, s), |c| g.draw(c, kit, Look::default()));
@@ -94,7 +97,10 @@ pub fn strip(kit: &Kit, gadgets: &[&dyn Gadget], layout: Layout, w: u32, h: u32)
 
 pub fn black(w: u32, h: u32) -> Pixels {
     let mut data = vec![0u8; (w * h * 4) as usize];
-    data.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255);
+    data.as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .for_each(|p| p[3] = 255);
     Pixels {
         width: w,
         height: h,
@@ -116,7 +122,10 @@ pub fn test_picture(kit: &Kit, w: u32, h: u32) -> Pixels {
             let t = i as f32 / (steps - 1) as f32;
             let color = Color::rgba((255.0 * (1.0 - t)) as u8, 60, (255.0 * t) as u8, 1.0);
             let x = band.x + band.w * i as f32 / steps as f32;
-            c.fill_rect(Rect::new(x, band.y, band.w / steps as f32 + 1.0, band.h), color);
+            c.fill_rect(
+                Rect::new(x, band.y, band.w / steps as f32 + 1.0, band.h),
+                color,
+            );
         }
         // The arrow, into the top left corner.
         let yellow = Color::rgba(255, 214, 10, 1.0);
@@ -135,9 +144,35 @@ pub fn test_picture(kit: &Kit, w: u32, h: u32) -> Pixels {
             yellow,
             unit * 0.7,
         );
-        corner(c, kit, "\u{2196} TOP LEFT", Rect::new(unit * 5.0, unit * 0.3, fw * 0.4, unit * 1.6), false, yellow);
-        corner(c, kit, "TOP RIGHT \u{2197}", Rect::new(fw * 0.55, unit * 0.3, fw * 0.45 - unit * 0.4, unit * 1.6), true, white());
-        corner(c, kit, "BOTTOM RIGHT \u{2198}", Rect::new(fw * 0.55, fh - unit * 3.0, fw * 0.45 - unit * 0.4, unit * 1.6), true, white());
+        corner(
+            c,
+            kit,
+            "\u{2196} TOP LEFT",
+            Rect::new(unit * 5.0, unit * 0.3, fw * 0.4, unit * 1.6),
+            false,
+            yellow,
+        );
+        corner(
+            c,
+            kit,
+            "TOP RIGHT \u{2197}",
+            Rect::new(fw * 0.55, unit * 0.3, fw * 0.45 - unit * 0.4, unit * 1.6),
+            true,
+            white(),
+        );
+        corner(
+            c,
+            kit,
+            "BOTTOM RIGHT \u{2198}",
+            Rect::new(
+                fw * 0.55,
+                fh - unit * 3.0,
+                fw * 0.45 - unit * 0.4,
+                unit * 1.6,
+            ),
+            true,
+            white(),
+        );
         let middle = Rect::new(unit * 5.0, fh * 0.3, fw - unit * 10.0, fh * 0.4);
         kit.text(
             c,
@@ -147,7 +182,12 @@ pub fn test_picture(kit: &Kit, w: u32, h: u32) -> Pixels {
             white(),
         );
         // A frame on the very edge: rows that wrap or are cut show at once.
-        c.stroke_round_rect(Rect::new(1.0, 1.0, fw - 2.0, fh - 2.0), 0.0, Color::rgba(0, 200, 120, 1.0), 2.0);
+        c.stroke_round_rect(
+            Rect::new(1.0, 1.0, fw - 2.0, fh - 2.0),
+            0.0,
+            Color::rgba(0, 200, 120, 1.0),
+            2.0,
+        );
     });
     drawn.unwrap_or_else(|_| black(w, h))
 }
@@ -175,7 +215,10 @@ mod tests {
             assert!(*x >= part && x + w * s <= part + 640.0 + 0.01, "{i}");
             assert!(*y >= 0.0 && y + h * s <= 462.0 + 0.01, "{i}");
             // As large as the part lets it be (within the edge).
-            assert!(w * s > 600.0 - 2.0 * 23.1 - 1.0 || h * s > 462.0 - 2.0 * 23.1 - 1.0, "{i}");
+            assert!(
+                w * s > 600.0 - 2.0 * 23.1 - 1.0 || h * s > 462.0 - 2.0 * 23.1 - 1.0,
+                "{i}"
+            );
         }
     }
 

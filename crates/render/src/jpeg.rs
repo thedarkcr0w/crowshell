@@ -65,7 +65,7 @@ impl Renderer {
                     pstrName: PWSTR(name.as_mut_ptr()),
                     ..Default::default()
                 };
-                Ok(options.Write(1, &what, &value)?)
+                options.Write(1, &what, &value)
             };
             put("ImageQuality", VARIANT::from(quality.clamp(0.0, 1.0)))?;
             put(
@@ -94,7 +94,9 @@ impl Renderer {
             stream.Seek(0, STREAM_SEEK_SET, None)?;
             let mut out = vec![0u8; n as usize];
             let mut read = 0;
-            stream.Read(out.as_mut_ptr().cast(), n, Some(&mut read)).ok()?;
+            stream
+                .Read(out.as_mut_ptr().cast(), n, Some(&mut read))
+                .ok()?;
             out.truncate(read as usize);
             Ok(out)
         }
@@ -183,7 +185,7 @@ mod tests {
         // A cap between them: some quality in between, under it.
         let cap = (best + worst) / 2;
         let (j, q) = r.jpeg_within(&p, 90, cap).unwrap();
-        assert!(j.len() <= cap && q < 90 && q >= LOWEST && q % STEP == 0);
+        assert!(j.len() <= cap && (LOWEST..90).contains(&q) && q % STEP == 0);
         // Room enough: as asked. None small enough: the lowest, as it is.
         assert_eq!(r.jpeg_within(&p, 90, best).unwrap().1, 90);
         let (j, q) = r.jpeg_within(&p, 90, worst - 1).unwrap();

@@ -306,7 +306,11 @@ impl Host {
                 shared: self.shared.clone(),
                 host: win,
             };
-            match Window::create(&self.slot_class, &hidden("USB screen gadget"), Box::new(slot)) {
+            match Window::create(
+                &self.slot_class,
+                &hidden("USB screen gadget"),
+                Box::new(slot),
+            ) {
                 Ok(w) => strip.slots.push(w),
                 Err(e) => eprintln!("USB screen gadget not made: {e}"),
             }
@@ -325,7 +329,8 @@ impl Host {
             let cfg = all.get(&s.cfg.serial);
             let refill = cfg.gadgets != s.cfg.gadgets;
             if cfg.resend != s.cfg.resend {
-                let _ = s.tx.send(Ask::Resend(Duration::from_millis(u64::from(cfg.resend))));
+                let _ =
+                    s.tx.send(Ask::Resend(Duration::from_millis(u64::from(cfg.resend))));
             }
             s.cfg = cfg;
             if refill {
@@ -542,7 +547,10 @@ fn watch(win: Win) -> Option<DeviceWatch> {
             win.post(WOKE, i, 0);
         }
     };
-    if let Err(e) = std::thread::Builder::new().name("usb-events".into()).spawn(wait) {
+    if let Err(e) = std::thread::Builder::new()
+        .name("usb-events".into())
+        .spawn(wait)
+    {
         eprintln!("USB screens: {e}");
     }
     Some(DeviceWatch::usb(raised))
@@ -554,7 +562,11 @@ pub fn run(test: Option<String>) -> crow_win32::Result<()> {
     let only = if test.is_some() { ONLY_TEST } else { ONLY };
     let Some(_only) = Only::one(only, 3000) else {
         // One runs: it is told.
-        let signal = if test.is_some() { usbscreen::TEST } else { usbscreen::CHANGED };
+        let signal = if test.is_some() {
+            usbscreen::TEST
+        } else {
+            usbscreen::CHANGED
+        };
         Signal::raise_named(signal);
         return Ok(());
     };
@@ -601,7 +613,11 @@ pub fn snapshot(out: &str, serial: Option<&str>, test: bool) -> crow_win32::Resu
     };
     let cfg = match serial {
         Some(s) => all.get(s),
-        None => all.screens.first().cloned().unwrap_or_else(|| Screen::new("demo")),
+        None => all
+            .screens
+            .first()
+            .cloned()
+            .unwrap_or_else(|| Screen::new("demo")),
     };
     let kit = Kit::new()?;
     let auto = State::load().get(&cfg.serial).map_or(0, |s| s.turn);
