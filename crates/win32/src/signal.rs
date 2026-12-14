@@ -101,7 +101,8 @@ pub fn wait_any(signals: &[&Signal], limit: Option<Duration>) -> Option<usize> {
     (i < signals.len()).then_some(i)
 }
 
-/// Raises an event when the PC wakes from sleep or a HID device comes or goes, until dropped.
+/// Raises an event when the PC wakes from sleep or a HID device (or with [`DeviceWatch::usb`],
+/// a USB device) comes or goes, until dropped.
 pub struct DeviceWatch {
     power: *mut c_void,
     devices: HCMNOTIFICATION,
@@ -134,8 +135,23 @@ unsafe extern "system" fn on_device(
     ERROR_SUCCESS.0
 }
 
+/// `GUID_DEVINTERFACE_USB_DEVICE`
+/// <https://learn.microsoft.com/en-us/windows-hardware/drivers/install/guid-devinterface-usb-device>
+const USB_DEVICE: windows::core::GUID =
+    windows::core::GUID::from_u128(0xA5DCBF10_6530_11D2_901F_00C04FB951ED);
+
 impl DeviceWatch {
     pub fn new(signal: Signal) -> Self {
+        // SAFETY: no arguments.
+        Self::of_class(signal, unsafe { HidD_GetHidGuid() })
+    }
+
+    /// As [`DeviceWatch::new`], for USB devices of any kind instead of HID devices.
+    pub fn usb(signal: Signal) -> Self {
+        Self::of_class(signal, USB_DEVICE)
+    }
+
+    fn of_class(signal: Signal, class: windows::core::GUID) -> Self {
         let signal = Box::new(signal);
         let context: *const Signal = &*signal;
         let params = Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
@@ -160,8 +176,7 @@ impl DeviceWatch {
             FilterType: CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE,
             ..Default::default()
         };
-        // SAFETY: no arguments.
-        filter.u.DeviceInterface.ClassGuid = unsafe { HidD_GetHidGuid() };
+        filter.u.DeviceInterface.ClassGuid = class;
         let mut devices = HCMNOTIFICATION::default();
         // SAFETY: an initialized filter; the context stays in place until drop unregisters.
         let r = unsafe {

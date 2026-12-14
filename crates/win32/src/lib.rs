@@ -191,6 +191,7 @@ pub mod trayhost;
 pub mod typing;
 pub mod unicode;
 pub mod updates;
+pub mod usbscreen;
 mod userreg;
 pub mod versions;
 pub mod video;
@@ -201,6 +202,7 @@ pub mod wifi;
 pub mod window;
 pub mod winevent;
 pub mod winkey;
+pub mod winusb;
 pub mod wmido;
 pub mod workarea;
 
