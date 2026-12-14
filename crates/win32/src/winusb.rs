@@ -11,6 +11,7 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_readpipe>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_setpipepolicy>
 //! - <https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/winusb-functions-for-pipe-policy-modification>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getoverlappedresult>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_free>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/cfgmgr32/nf-cfgmgr32-cm_get_device_interface_listw>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/cfgmgr32/nf-cfgmgr32-cm_open_devnode_key>
@@ -26,12 +27,15 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows::Win32::Devices::Usb::{
     PIPE_TRANSFER_TIMEOUT, USB_INTERFACE_DESCRIPTOR, UsbdPipeTypeBulk, WINUSB_INTERFACE_HANDLE,
-    WINUSB_PIPE_INFORMATION, WinUsb_Free, WinUsb_Initialize, WinUsb_QueryInterfaceSettings,
-    WinUsb_QueryPipe, WinUsb_ReadPipe, WinUsb_SetPipePolicy, WinUsb_WritePipe,
+    WINUSB_PIPE_INFORMATION, WinUsb_Free, WinUsb_GetOverlappedResult, WinUsb_Initialize,
+    WinUsb_QueryInterfaceSettings, WinUsb_QueryPipe, WinUsb_ReadPipe, WinUsb_SetPipePolicy,
+    WinUsb_WritePipe,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    CloseHandle, ERROR_IO_PENDING, ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE,
 };
+use windows::Win32::System::IO::OVERLAPPED;
+use windows::Win32::System::Threading::CreateEventW;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -216,9 +220,13 @@ pub struct Screen {
     usb: WINUSB_INTERFACE_HANDLE,
     out: u8,
     into: u8,
-    /// The timeout the IN pipe has now, in milliseconds.
-    waits: u32,
+    /// The timeouts the pipes have now, in milliseconds: out and in.
+    waits: (u32, u32),
 }
+
+/// How long a write of the handshake, and of a picture, may take (InfoPanel's).
+const HELLO_WRITE_MS: u32 = 5000;
+const WRITE_MS: u32 = 1000;
 
 impl Screen {
     /// Opens a screen CrowShell speaks to. Never in a test of this crate.
@@ -262,7 +270,7 @@ impl Screen {
             usb: WINUSB_INTERFACE_HANDLE::default(),
             out: 0,
             into: 0,
-            waits: 0,
+            waits: (0, 0),
         };
         // SAFETY: a live file handle and a local out-pointer; freed by drop.
         unsafe { WinUsb_Initialize(file, &mut s.usb) }?;
@@ -286,8 +294,35 @@ impl Screen {
             let why = "the device has no pair of bulk pipes";
             return Err(crate::Error::new(windows::Win32::Foundation::E_FAIL, why));
         }
-        s.set_timeout(s.out, 2000)?;
         Ok(s)
+    }
+
+    /// Gives the pipes these timeouts, where they have others.
+    fn wait(&mut self, out: Option<u32>, into: Option<u32>) -> crate::Result<()> {
+        if let Some(ms) = out.filter(|ms| *ms != self.waits.0) {
+            self.set_timeout(self.out, ms)?;
+            self.waits.0 = ms;
+        }
+        if let Some(ms) = into.filter(|ms| *ms != self.waits.1) {
+            self.set_timeout(self.into, ms)?;
+            self.waits.1 = ms;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, what: Checked<'_>) -> crate::Result<()> {
+        let b = what.bytes();
+        let ms = if b[0] == 0x02 { HELLO_WRITE_MS } else { WRITE_MS };
+        self.wait(Some(ms), None)?;
+        let mut sent = 0u32;
+        // SAFETY: a live interface handle; the buffer and count outlive the call, which
+        // returns when it is done (no OVERLAPPED).
+        unsafe { WinUsb_WritePipe(self.usb, self.out, b, Some(&mut sent), None) }?;
+        if sent as usize != b.len() {
+            let why = format!("{sent} of {} bytes were taken", b.len());
+            return Err(crate::Error::new(windows::Win32::Foundation::E_FAIL, why));
+        }
+        Ok(())
     }
 
     fn set_timeout(&self, pipe: u8, ms: u32) -> crate::Result<()> {
@@ -311,30 +346,53 @@ impl Screen {
 
 impl Link for Screen {
     fn put(&mut self, what: Checked<'_>) -> crate::Result<()> {
-        let b = what.bytes();
-        let mut sent = 0u32;
-        // SAFETY: a live interface handle; the buffer and count outlive the call, which
-        // returns when it is done (no OVERLAPPED).
-        unsafe { WinUsb_WritePipe(self.usb, self.out, b, Some(&mut sent), None) }?;
-        if sent as usize != b.len() {
-            let why = format!("{sent} of {} bytes were taken", b.len());
-            return Err(crate::Error::new(windows::Win32::Foundation::E_FAIL, why));
-        }
-        Ok(())
+        self.write(what)
     }
 
     fn get(&mut self, into: &mut [u8], ms: u32) -> crate::Result<usize> {
-        if self.waits != ms {
-            self.set_timeout(self.into, ms)?;
-            self.waits = ms;
-        }
+        self.wait(None, Some(ms))?;
         let mut got = 0u32;
-        // SAFETY: as in `put`, with a buffer of the length the binding passes.
+        // SAFETY: as in `write`, with a buffer of the length the binding passes.
         let r = unsafe { WinUsb_ReadPipe(self.usb, self.into, Some(into), Some(&mut got), None) };
         match r {
             Ok(()) => Ok(got as usize),
             Err(e) if e.code() == ERROR_SEM_TIMEOUT.to_hresult() => Ok(0),
             Err(e) => Err(e),
+        }
+    }
+
+    /// The read is posted first and waited for after the write (TRCC's and InfoPanel's
+    /// handshake): it ends when the answer is there, or with the pipe's timeout.
+    fn exchange(&mut self, what: Checked<'_>, into: &mut [u8], ms: u32) -> crate::Result<usize> {
+        self.wait(None, Some(ms))?;
+        // SAFETY: a manual-reset event of our own, closed below.
+        let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }?;
+        let ov = OVERLAPPED {
+            hEvent: event,
+            ..Default::default()
+        };
+        // SAFETY: a live interface handle; `into` and `ov` stay in place until the read has
+        // ended, which `WinUsb_GetOverlappedResult` below waits for whatever the write did.
+        let posted = unsafe { WinUsb_ReadPipe(self.usb, self.into, Some(into), None, Some(&ov)) };
+        let pending = match &posted {
+            Ok(()) => true,
+            Err(e) => e.code() == ERROR_IO_PENDING.to_hresult(),
+        };
+        let wrote = self.write(what);
+        let mut got = 0u32;
+        let read = if pending {
+            // SAFETY: the read posted above, with its OVERLAPPED; waits for it to end.
+            unsafe { WinUsb_GetOverlappedResult(self.usb, &ov, &mut got, true) }
+        } else {
+            posted
+        };
+        // SAFETY: our event, no longer used by the read that ended.
+        let _ = unsafe { CloseHandle(event) };
+        wrote?;
+        match read {
+            Ok(()) => Ok(got as usize),
+            // No answer is no failure: the caller goes on without one.
+            Err(_) => Ok(0),
         }
     }
 }

@@ -11,14 +11,15 @@
 //! refused, as is every other value but 1. Nothing here sends control transfers, resets or
 //! aborts pipes.
 //!
-//! The protocol is TRCC 2.1.6's (`USBLCDNEW.dll`, `ThreadSendDeviceDataLY`), as
+//! The protocol is TRCC 2.1.6's (`USBLCDNEW.dll`, `ThreadSendDeviceDataLY`), as InfoPanel
+//! speaks it on Windows to this very device (`DoWinUsbTrofeoBulkProtocol`), and as
 //! thermalright-trcc-linux (`ly_lcd.py`) and turing-smart-screen (`TrofeoVisionLy`) read it:
 //!
-//! - handshake: 2048 bytes out, 512 back (`03 FF`, byte 8 `01`); byte 20 is the model,
-//!   byte 22 + 1 the "SUB" that says which way up the panel is built in;
+//! - handshake: 2048 bytes out while 512 are read back (`03 FF`, byte 8 `01`); byte 20 is
+//!   the model, byte 22 + 1 the "SUB" that says which way up the panel is built in;
 //! - a picture: one baseline JPEG of the whole panel, in 512-byte chunks of a 16-byte header
-//!   and 496 bytes of it, padded with empty chunks to a multiple of four, written 4096 bytes
-//!   at a time; then 512 bytes back, `03 FF … 01` when it was taken;
+//!   and up to 496 bytes of it, padded with empty chunks to a multiple of four, written 4096
+//!   bytes at a time; then 512 bytes are read back;
 //! - the panel shows its own logo two or three seconds after the last picture: it is sent
 //!   again before that.
 
@@ -41,10 +42,10 @@ pub const WRITE: usize = 4096;
 const CHUNKS_ALIGN: usize = 4;
 /// TRCC never sends a JPEG of 450,000 bytes or more; at 570 KB the panel was seen to drop it.
 pub const MOST_JPEG: usize = 450_000;
-/// How long the answer to the handshake, and to a picture, may take.
-pub const HELLO_MS: u32 = 1000;
+/// How long the answer to the handshake, and to a picture, may take (InfoPanel's).
+pub const HELLO_MS: u32 = 10_000;
 pub const ACK_MS: u32 = 500;
-/// Pictures without an answer in a row, after which the handshake is made again (TRCC: one).
+/// Pictures without an answer in a row, after which the screen is opened again (InfoPanel).
 pub const MISSES: u32 = 5;
 
 /// Why a buffer may not be sent.
@@ -135,7 +136,7 @@ fn check_chunks(b: &[u8]) -> Result<(), Refused> {
         }
         let total = u32::from_le_bytes([c[2], c[3], c[4], c[5]]) as usize;
         let (len, count, index) = (u16_at(c, 6), u16_at(c, 9), u16_at(c, 11));
-        let sane = (1..=MOST_JPEG + 1).contains(&total)
+        let sane = (1..=MOST_JPEG).contains(&total)
             && (1..=DATA).contains(&len)
             && index < count
             && count == total.div_ceil(DATA)
@@ -157,15 +158,20 @@ pub fn handshake() -> Vec<u8> {
 }
 
 /// What a panel says of itself in its answer to the handshake.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Hello {
-    /// Bytes 16 to 19.
+    /// It answered at all. A panel that didn't is spoken to anyway, as InfoPanel does, and
+    /// taken for the 9.16" bar.
+    pub answered: bool,
+    /// The answer began `03 FF`, byte 8 `01`, as it should (otherwise only noted).
+    pub proper: bool,
+    /// Bytes 16 to 19: InfoPanel calls them the serial number.
     pub id: u32,
     /// Byte 20: 3 or less is the 9.16" bar, 4 the 6.86", 5 the 11.3".
     pub model: u8,
     /// Byte 22 + 1, as TRCC counts it: how the panel is built in.
     pub sub: u8,
-    /// What bytes 24 to 31 and 44 say of its size, for the record (TRCC never reads them).
+    /// What bytes 24 to 31 say of its size (480 or 599 rows: nobody goes by them).
     pub said: (u32, u32),
 }
 
@@ -174,83 +180,95 @@ pub struct Hello {
 pub struct Panel {
     pub name: &'static str,
     pub width: u32,
+    /// The rows a picture has (InfoPanel's 480).
     pub height: u32,
+    /// The rows Thermalright's own app sends: some panels have no more, and a taller picture
+    /// wraps around to their top or flickers.
+    pub short: u32,
 }
 
 impl Panel {
-    /// The Trofeo Vision 9.16" bar: what a panel is taken for before it said otherwise.
+    /// The Trofeo Vision 9.16" bar, both firmwares (that say 480 and 599 rows).
     pub const BAR: Panel = Panel {
         name: "Thermalright 9.16\u{201d} bar",
         width: 1920,
-        height: 462,
+        height: 480,
+        short: 462,
     };
 
-    /// By the model byte of the handshake's answer.
-    pub fn of_model(model: u8) -> Option<Panel> {
-        Some(match model {
-            0..=3 => Self::BAR,
-            4 => Panel {
-                name: "Thermalright 6.86\u{201d} screen",
-                width: 1280,
-                height: 480,
-            },
-            5 => Panel {
-                name: "Thermalright 11.3\u{201d} bar",
-                width: 1920,
-                height: 440,
-            },
-            _ => return None,
-        })
+    /// The rows a picture has.
+    pub fn rows(&self, short: bool) -> u32 {
+        if short { self.short } else { self.height }
     }
 }
 
 impl Hello {
+    /// The panel, if it is one CrowShell draws for: the 9.16" bar. The 6.86" and the 11.3"
+    /// (models 4 and 5) say so in their answer, and are left alone until someone tries them.
     pub fn panel(&self) -> Option<Panel> {
-        Panel::of_model(self.model)
+        match (self.answered, self.model) {
+            (false, _) | (true, 0..=3) => Some(Panel::BAR),
+            _ => None,
+        }
     }
 
-    /// Whether pictures are turned around before they are sent, to stand upright: so unless
-    /// SUB is 2, 3 or 4 (TRCC's table for the wide panels; turing-smart-screen says 2 and 4,
-    /// which is why the user can turn it again).
-    pub fn turned(&self) -> bool {
-        !matches!(self.sub, 2..=4)
+    /// What the panel is, in words, also when it is none of those drawn for.
+    pub fn name(&self) -> String {
+        match (self.answered, self.model) {
+            (false, _) => "Thermalright Trofeo Vision (it did not say which)".into(),
+            (true, 0..=3) => Panel::BAR.name.into(),
+            (true, 4) => "Thermalright 6.86\u{201d} screen".into(),
+            (true, 5) => "Thermalright 11.3\u{201d} bar".into(),
+            (true, m) => format!("Thermalright screen of model {m}"),
+        }
+    }
+
+    /// How far pictures are turned (clockwise, in degrees) to stand upright, unless the user
+    /// said otherwise: half way round unless SUB is 2, 3 or 4 (TRCC's table for the wide
+    /// panels; turing-smart-screen says 2 and 4, InfoPanel leaves it to the user).
+    pub fn turn(&self) -> u32 {
+        if !self.answered || matches!(self.sub, 2..=4) {
+            0
+        } else {
+            180
+        }
     }
 }
 
-/// The answer to the handshake, if it is one.
+/// What the answer to the handshake says (pure). `None`: there was no answer.
 pub fn hello(reply: &[u8]) -> Option<Hello> {
-    if reply.len() < 23 || (reply[0], reply[1], reply[8]) != (0x03, 0xFF, 0x01) {
+    if reply.is_empty() {
         return None;
     }
+    let byte = |at: usize| reply.get(at).copied().unwrap_or(0);
     let word = |at: usize| {
-        let b = reply.get(at..at + 4)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    };
-    let said = match (word(24), word(28), reply.get(44)) {
-        (Some(w), Some(h), Some(cut)) => (w, h.saturating_sub(u32::from(*cut))),
-        _ => (0, 0),
+        reply
+            .get(at..at + 4)
+            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     };
     Some(Hello {
-        id: word(16)?,
-        model: reply[20],
-        sub: reply[22].wrapping_add(1),
-        said,
+        answered: true,
+        proper: (byte(0), byte(1), byte(8)) == (0x03, 0xFF, 0x01),
+        id: word(16),
+        model: byte(20),
+        sub: byte(22).wrapping_add(1),
+        said: (word(24), word(28)),
     })
 }
 
-/// Whether the answer to a picture says it was taken.
+/// Whether the answer to a picture is the echo it should be (InfoPanel takes any answer).
 pub fn is_ack(reply: &[u8]) -> bool {
     reply.len() > 8 && (reply[0], reply[1], reply[8]) == (0x03, 0xFF, 0x01)
 }
 
-/// A JPEG in chunks as they are sent, padded with empty ones to a multiple of four. A JPEG
-/// whose length is a whole number of chunks gets one more byte after its end (the sources
-/// differ on how such a one is counted). Empty and too large ones are refused.
+/// A JPEG in chunks as they are sent: as many as it takes (the last one has what is left,
+/// 496 bytes when it comes out even), padded with empty ones to a multiple of four, as
+/// InfoPanel and TRCC send it. Empty and too large ones are refused.
 pub fn chunks(jpeg: &[u8]) -> Result<Vec<u8>, Refused> {
-    if jpeg.is_empty() || jpeg.len() > MOST_JPEG {
-        return Err(Refused::Length(jpeg.len()));
+    let total = jpeg.len();
+    if total == 0 || total > MOST_JPEG {
+        return Err(Refused::Length(total));
     }
-    let total = jpeg.len() + usize::from(jpeg.len() % DATA == 0);
     let n = total.div_ceil(DATA);
     let mut buf = vec![0u8; n.next_multiple_of(CHUNKS_ALIGN) * PACKET];
     for (i, c) in buf.chunks_mut(PACKET).take(n).enumerate() {
@@ -261,8 +279,7 @@ pub fn chunks(jpeg: &[u8]) -> Result<Vec<u8>, Refused> {
         c[6..8].copy_from_slice(&(len as u16).to_le_bytes());
         c[9..11].copy_from_slice(&(n as u16).to_le_bytes());
         c[11..13].copy_from_slice(&(i as u16).to_le_bytes());
-        let have = jpeg.len().saturating_sub(from).min(len);
-        c[HEADER..HEADER + have].copy_from_slice(&jpeg[from..from + have]);
+        c[HEADER..HEADER + len].copy_from_slice(&jpeg[from..from + len]);
     }
     Ok(buf)
 }
@@ -278,6 +295,12 @@ pub trait Link {
     fn put(&mut self, what: Checked<'_>) -> crate::Result<()>;
     /// Reads one packet, waiting at most `ms`; how many bytes came (0: none in time).
     fn get(&mut self, into: &mut [u8], ms: u32) -> crate::Result<usize>;
+    /// Sends and reads one packet with the reading already waiting while it is sent, as TRCC
+    /// and InfoPanel make the handshake; how many bytes came.
+    fn exchange(&mut self, what: Checked<'_>, into: &mut [u8], ms: u32) -> crate::Result<usize> {
+        self.put(what)?;
+        self.get(into, ms)
+    }
 }
 
 /// What went wrong.
@@ -286,9 +309,9 @@ pub enum Trouble {
     Refused(Refused),
     /// The device is gone, or the pipe failed.
     Link(crate::Error),
-    /// The handshake was not answered as it should have been.
-    NoHello,
-    /// A panel of a model that is not known.
+    /// [`MISSES`] pictures in a row were not answered: the screen is closed and opened again.
+    Silent,
+    /// A panel that is not the 9.16" bar.
     Unknown(Hello),
 }
 
@@ -297,8 +320,8 @@ impl fmt::Display for Trouble {
         match self {
             Trouble::Refused(r) => r.fmt(f),
             Trouble::Link(e) => write!(f, "{}", e.message()),
-            Trouble::NoHello => f.write_str("the screen did not answer"),
-            Trouble::Unknown(h) => write!(f, "a screen of a model not known ({})", h.model),
+            Trouble::Silent => f.write_str("the screen stopped answering"),
+            Trouble::Unknown(h) => write!(f, "{}: not supported yet", h.name()),
         }
     }
 }
@@ -315,25 +338,34 @@ impl From<crate::Error> for Trouble {
     }
 }
 
-/// A conversation with one screen.
+/// A conversation with one screen, from its handshake until it fails.
 pub struct Session<L> {
     link: L,
-    hello: Option<Hello>,
+    hello: Hello,
     /// Pictures without an answer, in a row.
     missed: u32,
 }
 
 impl<L: Link> Session<L> {
-    pub fn new(link: L) -> Self {
-        Self {
-            link,
-            hello: None,
-            missed: 0,
+    /// Makes the handshake (the caller waited 50 ms after opening the screen, as TRCC does).
+    /// No answer is no reason to stop: InfoPanel goes on, and so does this.
+    pub fn start(mut link: L) -> Result<Self, Trouble> {
+        let h = handshake();
+        let mut reply = [0u8; PACKET];
+        let n = link.exchange(Checked::new(&h)?, &mut reply, HELLO_MS)?;
+        let said = hello(&reply[..n]).unwrap_or_default();
+        if said.panel().is_none() {
+            return Err(Trouble::Unknown(said));
         }
+        Ok(Self {
+            link,
+            hello: said,
+            missed: 0,
+        })
     }
 
-    /// What the screen said of itself, once it did.
-    pub fn said(&self) -> Option<Hello> {
+    /// What the screen said of itself.
+    pub fn said(&self) -> Hello {
         self.hello
     }
 
@@ -341,52 +373,60 @@ impl<L: Link> Session<L> {
         &mut self.link
     }
 
-    /// Makes the handshake.
-    pub fn hello(&mut self) -> Result<Hello, Trouble> {
-        self.hello = None;
-        self.missed = 0;
-        let h = handshake();
-        self.link.put(Checked::new(&h)?)?;
-        let mut reply = [0u8; PACKET];
-        let n = self.link.get(&mut reply, HELLO_MS)?;
-        let said = hello(&reply[..n]).ok_or(Trouble::NoHello)?;
-        if said.panel().is_none() {
-            return Err(Trouble::Unknown(said));
-        }
-        self.hello = Some(said);
-        Ok(said)
-    }
-
-    /// Sends a picture (after the handshake, when that is still to be made); whether the
-    /// screen said it took it. After [`MISSES`] pictures in a row that it didn't, the next
-    /// one starts with the handshake again.
+    /// Sends a picture; whether the screen answered. After [`MISSES`] pictures in a row that
+    /// it didn't, [`Trouble::Silent`]: the screen is to be closed and opened again.
     pub fn show(&mut self, jpeg: &[u8]) -> Result<bool, Trouble> {
         let buf = chunks(jpeg)?;
-        if self.hello.is_none() {
-            self.hello()?;
-        }
         for w in writes(&buf) {
             self.link.put(Checked::new(w)?)?;
         }
         let mut reply = [0u8; PACKET];
-        let n = self.link.get(&mut reply, ACK_MS)?;
-        if is_ack(&reply[..n]) {
+        if self.link.get(&mut reply, ACK_MS)? > 0 {
             self.missed = 0;
             return Ok(true);
         }
         self.missed += 1;
         if self.missed >= MISSES {
-            self.hello = None;
+            return Err(Trouble::Silent);
         }
         Ok(false)
     }
 }
 
-/// A picture (premultiplied BGRA, as `crow_render::Pixels` has it) upside down: the panel is
-/// built in the other way round.
-pub fn turn_around(bgra: &mut [u8]) {
-    let (pixels, _) = bgra.as_chunks_mut::<4>();
-    pixels.reverse();
+/// A picture of `w` x `h` (premultiplied BGRA, as `crow_render::Pixels` has it) turned
+/// clockwise by `degrees` (0, 90, 180 or 270); and its size then.
+pub fn turn(bgra: &[u8], w: u32, h: u32, degrees: u32) -> (Vec<u8>, u32, u32) {
+    let (w, h) = (w as usize, h as usize);
+    let px = |x: usize, y: usize| {
+        let i = (y * w + x) * 4;
+        [bgra[i], bgra[i + 1], bgra[i + 2], bgra[i + 3]]
+    };
+    let mut out = Vec::with_capacity(bgra.len());
+    match degrees % 360 {
+        90 => {
+            // A row of the result is a column of the picture, from its bottom.
+            for x in 0..w {
+                for y in (0..h).rev() {
+                    out.extend_from_slice(&px(x, y));
+                }
+            }
+            (out, h as u32, w as u32)
+        }
+        180 => {
+            out.extend_from_slice(bgra);
+            out.as_chunks_mut::<4>().0.reverse();
+            (out, w as u32, h as u32)
+        }
+        270 => {
+            for x in (0..w).rev() {
+                for y in 0..h {
+                    out.extend_from_slice(&px(x, y));
+                }
+            }
+            (out, h as u32, w as u32)
+        }
+        _ => (bgra.to_vec(), w as u32, h as u32),
+    }
 }
 
 /// A picture as bright as `percent` of what it was: the panel has no light of its own to dim.
@@ -401,6 +441,7 @@ pub fn dim(bgra: &mut [u8], percent: u32) {
         }
     }
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -430,36 +471,43 @@ mod tests {
     #[test]
     fn the_real_answer_is_read() {
         let h = hello(&real_reply()).unwrap();
+        assert!(h.answered && h.proper);
         assert_eq!(h.id, u32::from_le_bytes([0xc5, 0xc4, 0x93, 0xe0]));
         assert_eq!((h.model, h.sub), (1, 3));
-        assert_eq!(h.said, (1920, 462));
+        assert_eq!(h.said, (1920, 480));
         assert_eq!(h.panel(), Some(Panel::BAR));
-        assert!(!h.turned(), "SUB 3: TRCC sends it as it is");
-        // Without the size fields, and short ones.
-        let short = &real_reply()[..23];
-        assert_eq!(hello(short).unwrap().said, (0, 0));
-        assert!(hello(&real_reply()[..22]).is_none());
-        let mut wrong = real_reply();
-        wrong[8] = 3;
-        assert!(hello(&wrong).is_none());
+        assert_eq!((Panel::BAR.rows(true), Panel::BAR.rows(false)), (462, 480));
+        assert_eq!(h.turn(), 0, "SUB 3: TRCC sends it as it is");
+        // Short answers and odd ones are read as far as they go, and only noted.
+        let short = hello(&real_reply()[..21]).unwrap();
+        assert_eq!((short.model, short.sub, short.said), (1, 1, (0, 0)));
+        let mut odd = real_reply();
+        odd[8] = 3;
+        let odd = hello(&odd).unwrap();
+        assert!(odd.answered && !odd.proper && odd.panel().is_some());
+        // No answer at all: the 9.16" bar, as it is.
         assert!(hello(&[]).is_none());
+        let none = Hello::default();
+        assert_eq!((none.panel(), none.turn()), (Some(Panel::BAR), 0));
     }
 
     #[test]
     fn models_and_the_turn() {
         let mut r = real_reply();
-        for (model, size) in [(0, (1920, 462)), (3, (1920, 462)), (4, (1280, 480))] {
+        for model in 0..=3 {
             r[20] = model;
-            let p = hello(&r).unwrap().panel().unwrap();
-            assert_eq!((p.width, p.height), size);
+            assert_eq!(hello(&r).unwrap().panel(), Some(Panel::BAR));
         }
-        r[20] = 5;
-        assert_eq!(hello(&r).unwrap().panel().unwrap().height, 440);
-        r[20] = 6;
-        assert_eq!(hello(&r).unwrap().panel(), None);
-        for (b22, turned) in [(0, true), (1, false), (2, false), (3, false), (4, true)] {
+        for model in [4, 5, 6, 255] {
+            r[20] = model;
+            let h = hello(&r).unwrap();
+            assert_eq!(h.panel(), None, "{model}");
+            assert!(!h.name().is_empty());
+        }
+        r[20] = 1;
+        for (b22, turn) in [(0, 180), (1, 0), (2, 0), (3, 0), (4, 180)] {
             r[22] = b22;
-            assert_eq!(hello(&r).unwrap().turned(), turned, "SUB {}", b22 + 1);
+            assert_eq!(hello(&r).unwrap().turn(), turn, "SUB {}", b22 + 1);
         }
         r[22] = 255;
         assert_eq!(hello(&r).unwrap().sub, 0);
@@ -508,10 +556,11 @@ mod tests {
         for (len, real, padded) in [
             (1, 1, 4),
             (495, 1, 4),
+            (496, 1, 4),
             (497, 2, 4),
-            (4 * 496 - 1, 4, 4),
+            (4 * 496, 4, 4),
             (4 * 496 + 1, 5, 8),
-            (8 * 496 - 1, 8, 8),
+            (8 * 496, 8, 8),
             (230_000, 464, 464),
             (MOST_JPEG, 908, 908),
         ] {
@@ -529,14 +578,14 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_number_of_chunks_gets_one_byte_more() {
+    fn a_whole_number_of_chunks_ends_with_a_full_one() {
         for n in [1, 4, 5] {
             let buf = chunks(&jpeg(n * DATA)).unwrap();
-            let total = u32::from_le_bytes(buf[2..6].try_into().unwrap()) as usize;
-            assert_eq!(total, n * DATA + 1);
-            assert_eq!(u16_at(&buf, 9), n + 1);
-            let last = &buf[n * PACKET..(n + 1) * PACKET];
-            assert_eq!((u16_at(last, 6), last[HEADER]), (1, 0));
+            assert_eq!(u32::from_le_bytes(buf[2..6].try_into().unwrap()) as usize, n * DATA);
+            assert_eq!(u16_at(&buf, 9), n);
+            let last = &buf[(n - 1) * PACKET..n * PACKET];
+            assert_eq!(u16_at(last, 6), DATA);
+            assert_eq!(u16_at(last, 11), n - 1);
         }
     }
 
@@ -574,6 +623,9 @@ mod tests {
             let mut h = handshake();
             (h[0], h[1]) = (a, b);
             assert!(Checked::new(&h).is_err(), "{a:02x} {b:02x}");
+            let mut c = chunks(&jpeg(600)).unwrap();
+            (c[PACKET], c[PACKET + 1]) = (a, b);
+            assert!(Checked::new(&c).is_err(), "later {a:02x} {b:02x}");
         }
         // A handshake with anything else in it, or of another length.
         let mut h = handshake();
@@ -594,13 +646,19 @@ mod tests {
         c[14] = 1;
         assert_eq!(check(&c), Err(Refused::Header));
         let mut c = chunks(&jpeg(600)).unwrap();
-        c[PACKET - 1] = 0; // fine: data
         c[4] = 1; // a total the count does not fit
+        assert_eq!(check(&c), Err(Refused::Header));
+        let mut c = chunks(&jpeg(600)).unwrap();
+        c[PACKET + HEADER + 200] = 7; // past the data of the last chunk
         assert_eq!(check(&c), Err(Refused::Header));
         let mut c = chunks(&jpeg(600)).unwrap();
         c.copy_within(0..PACKET, 2 * PACKET);
         c[..PACKET].fill(0);
         assert!(check(&c).is_err());
+        let mut c = chunks(&jpeg(600)).unwrap();
+        c[PACKET..2 * PACKET].fill(0);
+        c.copy_within(0..PACKET, 2 * PACKET);
+        assert_eq!(check(&c), Err(Refused::Order));
         assert_eq!(check(&[0; 2048]), Err(Refused::Command(0)));
         assert_eq!(check(&[1, 0xFF]), Err(Refused::Length(2)));
         assert_eq!(check(&[]), Err(Refused::Length(0)));
@@ -641,72 +699,78 @@ mod tests {
     }
 
     #[test]
-    fn a_session_greets_shows_and_greets_again() {
+    fn a_session_greets_shows_and_gives_up() {
         let mut fake = Fake::default();
         fake.answers.push_back(real_reply());
         fake.answers.push_back(ack());
-        let mut s = Session::new(fake);
-        // The first picture starts with the handshake.
+        let mut s = Session::start(fake).unwrap();
+        assert_eq!(s.said().model, 1);
         assert_eq!(s.show(&jpeg(5000)).unwrap(), true);
-        assert_eq!(s.said().unwrap().model, 1);
         let sent = &s.link().sent;
         assert_eq!(sent[0], handshake());
         // 5000 bytes: 11 chunks, 12 with padding: one write of 4096, one of 2048.
         assert_eq!(sent[1..].iter().map(Vec::len).collect::<Vec<_>>(), [4096, 2048]);
-        // Pictures without answers: the fifth has the next start with the handshake.
-        for i in 0..MISSES {
-            assert_eq!(s.show(&jpeg(100)).unwrap(), false);
-            assert_eq!(s.said().is_some(), i + 1 < MISSES);
-        }
-        s.link().sent.clear();
-        s.link().answers.push_back(real_reply());
-        s.link().answers.push_back(ack());
-        assert_eq!(s.show(&jpeg(100)).unwrap(), true);
-        assert_eq!(s.link().sent[0], handshake());
-        assert_eq!(s.link().sent.len(), 2);
         // An answer in between counts the misses from nothing again.
         for _ in 0..MISSES - 1 {
-            s.show(&jpeg(100)).unwrap();
+            assert_eq!(s.show(&jpeg(100)).unwrap(), false);
         }
-        s.link().answers.push_back(ack());
+        s.link().answers.push_back(vec![9]); // any answer counts, as in InfoPanel
         assert!(s.show(&jpeg(100)).unwrap());
-        assert!(!s.show(&jpeg(100)).unwrap());
-        assert!(s.said().is_some());
+        // Then five without: the screen is to be opened again.
+        for _ in 0..MISSES - 1 {
+            assert_eq!(s.show(&jpeg(100)).unwrap(), false);
+        }
+        assert!(matches!(s.show(&jpeg(100)), Err(Trouble::Silent)));
     }
 
     #[test]
-    fn a_session_without_a_screen() {
-        // No answer to the handshake: nothing else is sent.
-        let mut s = Session::new(Fake::default());
-        assert!(matches!(s.show(&jpeg(100)), Err(Trouble::NoHello)));
+    fn a_session_with_a_quiet_or_odd_screen() {
+        // No answer to the handshake: it goes on, taking the 9.16" bar.
+        let mut s = Session::start(Fake::default()).unwrap();
+        assert!(!s.said().answered);
+        assert_eq!(s.said().panel(), Some(Panel::BAR));
         assert_eq!(s.link().sent.len(), 1);
-        // A model that is not known: no picture.
-        let mut r = real_reply();
-        r[20] = 9;
-        s.link().answers.push_back(r);
-        assert!(matches!(s.show(&jpeg(100)), Err(Trouble::Unknown(_))));
-        assert_eq!(s.link().sent.len(), 2);
+        // A picture that may not go is refused before anything is sent.
+        assert!(matches!(s.show(&[]), Err(Trouble::Refused(_))));
+        assert_eq!(s.link().sent.len(), 1);
         // Unplugged.
         s.link().gone = true;
         assert!(matches!(s.show(&jpeg(100)), Err(Trouble::Link(_))));
-        // A picture that may not go is refused before anything is sent.
-        s.link().gone = false;
-        s.link().sent.clear();
-        assert!(matches!(s.show(&[]), Err(Trouble::Refused(_))));
-        assert!(s.link().sent.is_empty());
+        // Another model: only the handshake was sent.
+        let mut r = real_reply();
+        r[20] = 5;
+        let mut fake = Fake::default();
+        fake.answers.push_back(r);
+        assert!(matches!(Session::start(fake), Err(Trouble::Unknown(_))));
+        // Gone before the handshake.
+        let fake = Fake {
+            gone: true,
+            ..Default::default()
+        };
+        assert!(matches!(Session::start(fake), Err(Trouble::Link(_))));
     }
 
     #[test]
     fn turned_and_dimmed() {
-        let mut p = vec![1, 2, 3, 255, 10, 20, 30, 255, 100, 200, 250, 128];
-        turn_around(&mut p);
-        assert_eq!(p, [100, 200, 250, 128, 10, 20, 30, 255, 1, 2, 3, 255]);
+        // 3 x 2: a b c / d e f, one byte each (all four the same).
+        let px = |v: u8| [v, v, v, v];
+        let pic: Vec<u8> = [1, 2, 3, 4, 5, 6].into_iter().flat_map(px).collect();
+        let firsts = |v: &[u8]| v.chunks(4).map(|c| c[0]).collect::<Vec<_>>();
+        let (r, w, h) = turn(&pic, 3, 2, 0);
+        assert_eq!((firsts(&r), w, h), (vec![1, 2, 3, 4, 5, 6], 3, 2));
+        let (r, w, h) = turn(&pic, 3, 2, 180);
+        assert_eq!((firsts(&r), w, h), (vec![6, 5, 4, 3, 2, 1], 3, 2));
+        // Clockwise: the left column, from the bottom, is the top row.
+        let (r, w, h) = turn(&pic, 3, 2, 90);
+        assert_eq!((firsts(&r), w, h), (vec![4, 1, 5, 2, 6, 3], 2, 3));
+        let (r, w, h) = turn(&pic, 3, 2, 270);
+        assert_eq!((firsts(&r), w, h), (vec![3, 6, 2, 5, 1, 4], 2, 3));
+        let mut p = vec![100, 200, 250, 128];
         dim(&mut p, 50);
-        assert_eq!(&p[..4], &[50, 100, 125, 128]);
-        let before = p.clone();
+        assert_eq!(p, [50, 100, 125, 128]);
         dim(&mut p, 100);
-        assert_eq!(p, before);
+        assert_eq!(p, [50, 100, 125, 128]);
         dim(&mut p, 0);
-        assert!(p.chunks(4).all(|c| c[..3] == [0, 0, 0]));
+        assert_eq!(p, [0, 0, 0, 128]);
     }
 }
