@@ -16,6 +16,11 @@
 //! - `--front`: brings them in front of the windows, until another one comes to the front;
 //!   once more puts them back (Windows 7's Win+G).
 //! - `--quit`: closes them until the next start.
+//! - `--usb-screen`: draws gadgets on the USB screens that are on in Settings ([`usb`]; the
+//!   dock starts it); `--usb-screen --test <serial>`: the test picture on that one, ten
+//!   seconds.
+//! - `--snapshot-usb-screen out.png [serial] [--test]`: what a USB screen shows, with
+//!   made-up numbers (`CROWSHELL_SNAPSHOT_USBSCREEN=demo`: with the usual settings).
 //! - `--snapshot out.png [gadget|gallery|sidebar|meters]`: draws to a file, without a
 //!   display (`meters`: all of those, in every style); `--snapshot out.png <gadget> menu`
 //!   draws its menu.
@@ -65,6 +70,7 @@ mod strip;
 mod style;
 mod themes;
 mod time;
+mod usb;
 mod visual;
 mod watch;
 mod words;
@@ -93,6 +99,21 @@ fn main() -> ExitCode {
         Some("--load") => host::run(None, Some(true)),
         Some("--load-back") => host::run(None, Some(false)),
         Some("--gallery") => gallery::run(),
+        Some("--usb-screen") => match arg(1) {
+            Some("--test") => match arg(2) {
+                Some(serial) => usb::run(Some(serial.to_string())),
+                None => return usage(),
+            },
+            _ => usb::run(None),
+        },
+        Some("--snapshot-usb-screen") => match arg(1) {
+            Some(out) => {
+                let test = args.iter().any(|a| a == "--test");
+                let serial = arg(2).filter(|a| *a != "--test");
+                usb::snapshot(out, serial, test)
+            }
+            None => return usage(),
+        },
         Some("--front") => {
             host::front();
             Ok(())

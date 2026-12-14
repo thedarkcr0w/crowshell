@@ -214,7 +214,12 @@ pub fn guids_in(text: &str) -> Vec<GUID> {
         .collect()
 }
 
-/// The screen's two bulk pipes.
+/// An error that says why a screen is not opened.
+pub fn refused(why: &str) -> crate::Error {
+    crate::Error::new(windows::Win32::Foundation::E_ACCESSDENIED, why)
+}
+
+/// The screen's two bulk pipes (of interface 0 in configuration 1, which WinUSB chose).
 pub struct Screen {
     file: HANDLE,
     usb: WINUSB_INTERFACE_HANDLE,
@@ -232,8 +237,7 @@ impl Screen {
     /// Opens a screen CrowShell speaks to. Never in a test of this crate.
     pub fn open(found: &Found) -> crate::Result<Self> {
         if cfg!(test) || !found.supported() {
-            let why = "this USB device is not opened";
-            return Err(crate::Error::new(windows::Win32::Foundation::E_ACCESSDENIED, why));
+            return Err(refused("this USB device is not opened"));
         }
         // The interface WinUSB was given, else the device's own (which WinUSB answers on too
         // when it is the device's driver).

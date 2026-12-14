@@ -154,6 +154,7 @@ dependencies = [
 name = "crowshell-gadgets"
 version = "0.0.1"
 dependencies = [
+ "crow-config",
  "crow-fans",
  "crow-peripherals",
  "crow-render",
