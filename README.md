@@ -180,6 +180,10 @@ Win+Shift+C, click anywhere and the color is copied. The editor shows it in ever
 
 ![The color editor](assets/screenshots/colors.webp)
 
+### Video
+
+Plays what VLC plays, through FFmpeg: MKV, MP4, AVI, TS and the rest, H.264, HEVC, AV1 and VP9 decoded by the graphics card, HDR toned down for an ordinary screen. Subtitles from the film or a file next to it, sound and subtitle delays, speed without the chipmunk voice, a picture over the seek bar, the rest of the folder as a playlist, and it remembers where you stopped. VLC's keys work.
+
 ### And more
 
 - **Sensors**: more than 300 of them in Tasks, with a minute of history
@@ -201,7 +205,8 @@ Win+Shift+C, click anywhere and the color is copied. The editor shows it in ever
 | Device Manager, Disk Management, Event Viewer, Task Scheduler, Registry Editor | **Manage** |
 | Windows Terminal, the console | **Terminal** |
 | Photos | **Photos** |
-| Windows Media Player, Films & TV | **Player** |
+| Windows Media Player | **Player** |
+| Films & TV, VLC | **Video** |
 | Snipping Tool, Game Bar recording | **Snip** |
 | Notepad, WordPad, Paint, Calculator, Clock, Sound Recorder | **Notepad, Write, Paint, Calculator, Clock, Recorder** |
 | Sticky Notes | **Sticky Notes** |
@@ -281,6 +286,8 @@ Want to know how it's built? [AGENTS.md](AGENTS.md) explains the code. The pictu
 ## License
 
 CrowShell is licensed under [CC BY-NC-SA 4.0](LICENSE) (Creative Commons Attribution-NonCommercial-ShareAlike 4.0). Use it, change it and share it, with credit.
+
+Video uses [FFmpeg](https://ffmpeg.org) 9.1 (commit [6a99270c64](https://github.com/FFmpeg/FFmpeg/tree/6a99270c64)), licensed under the LGPL v3, unmodified, as built by [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds). Its DLLs come in their own folder (`ffmpeg`, with its license and where its source is) and are loaded only when a film is opened.
 
 ## Copyright & Attribution
 

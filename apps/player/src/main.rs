@@ -3,7 +3,8 @@
 //! - The library: albums with their covers, artists, songs, films, playlists (`library.rs`).
 //!   It is the Music and Videos folders; nothing has to be added by hand.
 //! - Songs are played by an engine of our own (`engine.rs`): one goes into the next without a
-//!   gap, with an equalizer (`equalizer.rs`). Films by Media Foundation.
+//!   gap, with an equalizer (`equalizer.rs`). Films open in Video (`crowshell-video`) where it is
+//!   installed, else Media Foundation plays them here.
 //! - Visualizations (`visual.rs`): bars, alchemy, strings. Full screen: F11 or a double click.
 //! - Media keys and the dock's card of what is playing (`crow_win32::transport`).
 //! - Lyrics (Ctrl+L, or the button with three dots): the words in the song's file, as Windows
@@ -1020,6 +1021,12 @@ impl Player {
     /// Plays the one that is its turn.
     fn begin(&mut self, cx: &Cx<'_>) {
         let Some(song) = self.now() else { return };
+        // Films are Video's, where it is installed; here they play by Media Foundation.
+        if song.film() && self.win.is_some() && in_video(&song.path) {
+            self.stop(cx);
+            self.note = Some(format!("{} plays in Video", song.title));
+            return;
+        }
         self.remember();
         self.running = Some(song.clone());
         self.counted = false;
@@ -2592,6 +2599,14 @@ impl Player {
 }
 
 /// Whether a song was heard, being at `at` of `long` seconds: half of it, or four minutes.
+/// Opens a film in CrowShell Video, when it is next to the Player.
+fn in_video(film: &Path) -> bool {
+    let Some(exe) = filesapp::companion("crowshell-video.exe") else {
+        return false;
+    };
+    Command::new(exe).arg(film).spawn().is_ok()
+}
+
 fn heard(at: f64, long: f64) -> bool {
     long > 0.0 && at >= (long / 2.0).min(240.0)
 }

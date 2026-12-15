@@ -25,6 +25,8 @@ pub enum Cursor {
     /// Bottom left to top right.
     Rising,
     No,
+    /// None at all (a film in full screen, while the mouse rests).
+    Hidden,
 }
 
 /// Shows a pointer, until the next `WM_SETCURSOR` (which a window answers with this).
@@ -40,6 +42,11 @@ pub fn set(c: Cursor) {
         Cursor::Falling => IDC_SIZENWSE,
         Cursor::Rising => IDC_SIZENESW,
         Cursor::No => IDC_NO,
+        Cursor::Hidden => {
+            // SAFETY: no cursor: nothing to load or keep.
+            unsafe { SetCursor(None) };
+            return;
+        }
     };
     // SAFETY: predefined system cursors need no module and are never destroyed.
     unsafe {

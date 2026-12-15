@@ -3,7 +3,9 @@
 Installs CrowShell for the current user, or removes it.
 
 .DESCRIPTION
-Builds the release, copies the programs to %LOCALAPPDATA%\Programs\CrowShell, adds this
+Builds the release, copies the programs to %LOCALAPPDATA%\Programs\CrowShell (with FFmpeg's
+DLLs, which Video loads, in its folder "ffmpeg": from vendor\ffmpeg, or the package's
+bin\ffmpeg; scripts\get-ffmpeg.ps1 fetches them), adds this
 user's sign-in entry (HKCU Run "CrowShell" = crowshell.exe --supervise, the same entry as
 the switch in CrowShell Settings), adds Start menu shortcuts, and switches the running dock
 to the installed copy. Only the current user's settings are touched: no shell, Winlogon,
@@ -42,10 +44,11 @@ $runName = 'CrowShell'
 $winlogon = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon'
 $taskName = 'CrowShell'
 $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'CrowShell'
-$apps = 'crowshell', 'crowshell-files', 'crowshell-settings', 'crowshell-tasks', 'crowshell-terminal', 'crowshell-photos', 'crowshell-manage', 'crowshell-gadgets', 'crowshell-notes', 'crowshell-notepad', 'crowshell-write', 'crowshell-calc', 'crowshell-paint', 'crowshell-games', 'crowshell-clock', 'crowshell-recorder', 'crowshell-snip', 'crowshell-print', 'crowshell-agent', 'crowshell-scan', 'crowshell-magnifier', 'crowshell-osk', 'crowshell-charmap', 'crowshell-colors', 'crowshell-player', 'crowshell-saver', 'crowfetch'
+$apps = 'crowshell', 'crowshell-files', 'crowshell-settings', 'crowshell-tasks', 'crowshell-terminal', 'crowshell-photos', 'crowshell-manage', 'crowshell-gadgets', 'crowshell-notes', 'crowshell-notepad', 'crowshell-write', 'crowshell-calc', 'crowshell-paint', 'crowshell-games', 'crowshell-clock', 'crowshell-recorder', 'crowshell-snip', 'crowshell-print', 'crowshell-agent', 'crowshell-scan', 'crowshell-magnifier', 'crowshell-osk', 'crowshell-charmap', 'crowshell-colors', 'crowshell-player', 'crowshell-video', 'crowshell-saver', 'crowfetch'
 $shortcuts = @(
     @{ Name = 'Files'; Exe = 'crowshell-files.exe'; Info = 'CrowShell Files' },
     @{ Name = 'Player'; Exe = 'crowshell-player.exe'; Info = 'CrowShell Player: music and films' },
+    @{ Name = 'Video'; Exe = 'crowshell-video.exe'; Info = 'CrowShell Video: films of every kind, through FFmpeg' },
     @{ Name = 'Photos'; Exe = 'crowshell-photos.exe'; Info = 'CrowShell Photos' },
     @{ Name = 'Terminal'; Exe = 'crowshell-terminal.exe'; Info = 'CrowShell Terminal' },
     @{ Name = 'Gadgets'; Exe = 'crowshell-gadgets.exe'; Args = '--gallery'; Info = 'CrowShell Gadgets' },
@@ -145,7 +148,7 @@ if ($Uninstall) {
     Stop-Dock
     if (Test-Path $menu) { Remove-Item $menu -Recurse -Force; Write-Host 'Removed the Start menu shortcuts.' }
     if (Test-Path $dest) {
-        Get-ChildItem $dest -File | ForEach-Object { Remove-OrSetAside $_.FullName }
+        Get-ChildItem $dest -File -Recurse | ForEach-Object { Remove-OrSetAside $_.FullName }
         Remove-Item $dest -Recurse -Force -ErrorAction SilentlyContinue
     }
     $d = [CrowInstall]::FindWindowW('CrowShell.Desktop', [NullString]::Value)
@@ -183,6 +186,20 @@ $release = if ($From) { (Resolve-Path $From).Path } else { Join-Path $repo 'targ
 foreach ($a in $apps) {
     if (-not (Test-Path (Join-Path $release "$a.exe"))) { throw "$a.exe is not built in $release" }
 }
+# FFmpeg's DLLs for Video: the package's folder "ffmpeg", or vendor\ffmpeg of the repository.
+$ffmpegFrom = $null
+if ($From) {
+    $ffmpegFrom = Join-Path $release 'ffmpeg'
+    if (-not (Test-Path (Join-Path $ffmpegFrom 'avcodec-63.dll'))) {
+        throw "FFmpeg's DLLs are not in ${ffmpegFrom}: this package is not whole."
+    }
+} else {
+    . (Join-Path $PSScriptRoot 'ffmpeg-dlls.ps1')
+    $vendor = Find-Ffmpeg $repo
+    $ffmpegFrom = Join-Path ([IO.Path]::GetTempPath()) "crowshell-ffmpeg-$PID"
+    if (Test-Path $ffmpegFrom) { Remove-Item $ffmpegFrom -Recurse -Force }
+    Write-FfmpegFolder $vendor $ffmpegFrom
+}
 
 # All of it is there before the dock is closed: where CrowShell is what Windows starts, the
 # dock is all the user has, and a full disk must not take it away.
@@ -192,6 +209,13 @@ foreach ($a in $apps) {
     # Unpacked from a download, they carry its mark: the user chose to install them.
     if ($From) { Unblock-File (Join-Path $dest "$a.exe.new") -ErrorAction SilentlyContinue }
 }
+$ffmpegDest = Join-Path $dest 'ffmpeg'
+New-Item -ItemType Directory -Force -Path $ffmpegDest | Out-Null
+foreach ($f in Get-ChildItem $ffmpegFrom -File) {
+    Copy-Item $f.FullName (Join-Path $ffmpegDest "$($f.Name).new") -Force
+    if ($From) { Unblock-File (Join-Path $ffmpegDest "$($f.Name).new") -ErrorAction SilentlyContinue }
+}
+if (-not $From) { Remove-Item $ffmpegFrom -Recurse -Force -ErrorAction SilentlyContinue }
 
 # Settings brought along: taken before the dock starts, so that it starts with them. What was
 # there is kept beside them.
@@ -254,7 +278,7 @@ if ((Test-Path $notes) -and (Get-FileHash $notes).Hash -ne (Get-FileHash (Join-P
     Start-Process $notes '--quit' -Wait
 }
 # Copies set aside by an earlier install, if nothing uses them any more.
-Get-ChildItem $dest -Filter '*.old-*' -File -ErrorAction SilentlyContinue |
+Get-ChildItem $dest -Filter '*.old-*' -File -Recurse -ErrorAction SilentlyContinue |
     ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
 Write-Host "Installing to $dest"
 foreach ($a in $apps) {
@@ -263,6 +287,13 @@ foreach ($a in $apps) {
     Remove-OrSetAside $target
     Move-Item "$target.new" $target
 }
+# FFmpeg's: a DLL that a playing Video holds is set aside as the programs are.
+foreach ($new in Get-ChildItem $ffmpegDest -Filter '*.new' -File) {
+    $target = $new.FullName.Substring(0, $new.FullName.Length - 4)
+    Remove-OrSetAside $target
+    Move-Item $new.FullName $target
+}
+Write-Host "FFmpeg for Video: $ffmpegDest"
 # Windows calls a screen saver a .scr: another name of the same file.
 $scr = Join-Path $dest 'crowshell-saver.scr'
 Remove-OrSetAside $scr

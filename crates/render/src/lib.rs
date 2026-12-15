@@ -22,6 +22,7 @@ mod copies;
 mod display;
 mod edited;
 mod ellipsis;
+pub mod ffmpeg;
 mod fontfile;
 mod fonts;
 mod frames;
@@ -46,6 +47,7 @@ pub mod stage;
 mod surface;
 mod target;
 mod text;
+pub mod video;
 
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};

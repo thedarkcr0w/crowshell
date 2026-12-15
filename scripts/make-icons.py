@@ -198,6 +198,16 @@ def play(d):
     line(d, [(436, 372), (672, 512), (436, 652), (436, 372)], 36)
 
 
+def film(d):
+    # A strip of film, a play mark on it.
+    rr(d, (196, 250, 828, 774), 72, outline=WHITE, width=52)
+    for x in range(276, 760, 116):
+        rr(d, (x, 300, x + 48, 340), 10, fill=WHITE)
+        rr(d, (x, 684, x + 48, 724), 10, fill=WHITE)
+    d.polygon([(450, 414), (450, 610), (618, 512)], fill=WHITE)
+    line(d, [(450, 414), (618, 512), (450, 610), (450, 414)], 30)
+
+
 def waves(d):
     # Northern lights over a hill.
     for x, top, a in ((300, 330, 150), (430, 240, 220), (560, 300, 255), (690, 220, 190)):
@@ -291,6 +301,7 @@ ICONS = {
     "photos": ((86, 190, 255), (26, 108, 226), mountains),
     "manage": ((170, 132, 255), (98, 66, 205), wrench),
     "player": ((255, 168, 76), (226, 84, 40), play),
+    "video": ((255, 104, 120), (178, 26, 70), film),
     "saver": ((46, 196, 182), (28, 58, 140), waves),
     "gadgets": ((255, 134, 150), (214, 52, 92), clock),
     "notes": ((255, 222, 92), (244, 174, 28), sticky),

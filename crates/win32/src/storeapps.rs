@@ -258,7 +258,7 @@ const SETTINGS: &str = "crowshell-settings.exe";
 const KNOWN: &[(&str, &str, Option<Ours>)] = &[
     ("microsoft.windowsstore", "Microsoft Store", None),
     ("microsoft.zunemusic", "Media Player", ours("crowshell-player.exe", "", "Player")),
-    ("microsoft.zunevideo", "Movies & TV", ours("crowshell-player.exe", "", "Player")),
+    ("microsoft.zunevideo", "Movies & TV", ours("crowshell-video.exe", "", "Video")),
     ("microsoft.windows.photos", "Photos", ours("crowshell-photos.exe", "", "Photos")),
     ("microsoft.mspaint", "Paint 3D", ours("crowshell-paint.exe", "", "Paint")),
     ("microsoft.windowscalculator", "Calculator", ours("crowshell-calc.exe", "", "Calculator")),
