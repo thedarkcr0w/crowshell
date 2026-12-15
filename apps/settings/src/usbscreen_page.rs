@@ -1,6 +1,9 @@
 //! Settings > USB screens: small screens that plug in by USB and are no display of Windows'
-//! (Thermalright's Trofeo Vision bar), and the gadgets CrowShell draws on them: which, in
-//! which order, how the picture is turned and how bright, with a picture of what is sent.
+//! (Thermalright's Trofeo Vision bar and its other screens), and the gadgets CrowShell draws on
+//! them: which, in which order, how the picture is turned and how bright, with a picture of
+//! what is sent. Each screen's name and size are what its answer said (the program that draws
+//! keeps them in `usbscreen-state.ini`); every model but the 9.16" bar says it was never tried
+//! on hardware, and those CrowShell does not speak to say why.
 //!
 //! The screens are found by the configuration manager, never opened here: only
 //! `crowshell-gadgets --usb-screen` speaks to them (`crow_win32::usbscreen`), which the
@@ -206,10 +209,35 @@ impl Rows {
             let name = seen
                 .map(|x| x.name.clone())
                 .filter(|n| !n.is_empty())
+                .or_else(|| s.found.as_ref().map(|f| f.name.to_string()))
                 .unwrap_or_else(|| "Thermalright Trofeo Vision".into());
-            let size = format!("{}\u{d7}{}", Panel::BAR.width, Panel::BAR.rows(cfg.short));
             let ids = s.found.as_ref().map_or("0416:5408".into(), Found::ids);
-            let sub = format!("{size} \u{b7} USB {ids} \u{b7} {}", s.serial);
+            let answered = seen.filter(|x| x.width > 0 && x.height > 0);
+            let size = match answered {
+                Some(x) => {
+                    let rows = if cfg.short && x.short > 0 {
+                        x.short
+                    } else {
+                        x.height
+                    };
+                    format!("{}\u{d7}{rows}", x.width)
+                }
+                None if ids == "0416:5408" => {
+                    format!("{}\u{d7}{}", Panel::BAR.width, Panel::BAR.rows(cfg.short))
+                }
+                None => "Size known once it answers".into(),
+            };
+            let mut sub = format!("{size} \u{b7} USB {ids} \u{b7} {}", s.serial);
+            let untested = match answered {
+                Some(x) => x.untested,
+                None => s.found.as_ref().is_some_and(Found::untested),
+            };
+            if untested {
+                sub.push_str(" \u{b7} untested on hardware");
+            }
+            if answered.is_some_and(|x| x.width == x.height) {
+                sub.push_str(" \u{b7} drawn in the square (a round one hides the corners)");
+            }
             let (status, tone) = match (&s.found, seen) {
                 (None, _) => ("Not connected".to_string(), Tone::Plain),
                 (Some(_), Some(x)) if cfg.on && !x.status.is_empty() => {
@@ -233,7 +261,8 @@ impl Rows {
                 '\u{E7F4}',
                 f.name,
                 format!(
-                    "Found, not supported yet \u{b7} USB {} \u{b7} {}",
+                    "Not supported: {} \u{b7} USB {} \u{b7} {}",
+                    f.kind.why,
                     f.ids(),
                     f.serial
                 ),
@@ -333,13 +362,6 @@ impl Rows {
             )
             .with(turns),
             Row::new(
-                '\u{E799}',
-                "Picture height 462, as Thermalright's app",
-                "Fixes a picture that wraps around or flickers; off: 480 rows, if the bottom \
-                 looks cut",
-            )
-            .switched(cfg.short, SHORT),
-            Row::new(
                 '\u{E706}',
                 "Brightness",
                 "The screen has no light to dim: the picture is darkened",
@@ -368,6 +390,10 @@ impl Rows {
             )
             .with(resends.collect()),
         ];
+        if self.has_short(cfg) {
+            let row = short_row(self.state.get(&cfg.serial));
+            rows.insert(1, row.switched(cfg.short, SHORT));
+        }
         let connected = self.chosen().is_some_and(|s| s.found.is_some());
         let test = Row::new(
             '\u{E7F4}',
@@ -383,6 +409,15 @@ impl Rows {
             _ => test.with(vec![self.armed.button("Send it to the screen", TEST)]),
         });
         rows
+    }
+
+    /// Whether the chosen screen lets the user choose fewer rows (the bar, until it said what
+    /// it is, does).
+    fn has_short(&self, cfg: &Screen) -> bool {
+        match self.state.get(&cfg.serial) {
+            Some(x) if x.width > 0 && x.height > 0 => x.short > 0 && x.short < x.height,
+            _ => true,
+        }
     }
 
     /// Sends the test picture: by the program that draws on it, or one of its own.
@@ -410,6 +445,27 @@ impl Rows {
     }
 }
 
+/// The switch for fewer rows: the bar's 462 as Thermalright's app sends, or another screen's.
+fn short_row(seen: Option<&usbscreen::Seen>) -> Row {
+    match seen.filter(|x| x.width > 0 && x.short > 0 && x.short != 462) {
+        Some(x) => Row::new(
+            '\u{E799}',
+            format!("Picture height {}", x.short),
+            format!(
+                "Fixes a picture that wraps around or flickers; off: {} rows, if the bottom \
+                 looks cut",
+                x.height
+            ),
+        ),
+        None => Row::new(
+            '\u{E799}',
+            "Picture height 462, as Thermalright's app",
+            "Fixes a picture that wraps around or flickers; off: 480 rows, if the bottom \
+             looks cut",
+        ),
+    }
+}
+
 impl Source for Rows {
     fn refresh(&mut self) {
         self.all = if self.demo {
@@ -422,18 +478,21 @@ impl Source for Rows {
         self.state = if self.demo {
             let mut st = State::default();
             let s = st.get_mut("DEMO0001");
-            s.name = Panel::BAR.name.into();
+            let bar = Panel::BAR;
+            s.name = bar.name.into();
+            (s.width, s.height, s.short) = (bar.width, bar.height, bar.short);
             s.status = "Showing 4 gadgets".into();
             st
         } else {
             State::load()
         };
         if self.demo {
-            let path = |p: &str| format!(r"\\?\USB#VID_0416&PID_{p}#{{a5dcbf10}}");
-            let mut found: Vec<Found> = [("5408#DEMO0001", "5408"), ("5302#DEMO0002", "5302")]
-                .iter()
-                .filter_map(|(p, _)| winusb::read_path(&path(p)))
-                .collect();
+            let path = |p: &str| format!(r"\\?\USB#{p}#{{a5dcbf10}}");
+            let mut found: Vec<Found> =
+                ["VID_0416&PID_5408#DEMO0001", "VID_0402&PID_3922#DEMO0002"]
+                    .iter()
+                    .filter_map(|p| winusb::read_path(&path(p)))
+                    .collect();
             found.sort_by_key(|f| !f.supported());
             self.found = Some(found);
             self.draw_again();

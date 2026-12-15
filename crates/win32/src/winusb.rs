@@ -44,21 +44,75 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{GUID, PCWSTR};
 
-use crate::usbscreen::{Checked, Link, PRODUCT_LY, VENDOR};
+use crate::usbscreen::{Checked, Link, PRODUCT_LY, PRODUCT_LY1, VENDOR, Wire};
 
 /// `GUID_DEVINTERFACE_USB_DEVICE`
 /// <https://learn.microsoft.com/en-us/windows-hardware/drivers/install/guid-devinterface-usb-device>
 const USB_DEVICE: GUID = GUID::from_u128(0xA5DCBF10_6530_11D2_901F_00C04FB951ED);
 
-/// Thermalright's screens that are known, and what they are: only the first one is spoken to.
-/// The others speak other protocols, or this one with differences nobody has tried.
-pub const KNOWN: [(u16, u16, &str); 6] = [
-    (VENDOR, PRODUCT_LY, "Trofeo Vision"),
-    (0x0416, 0x5409, "Trofeo Vision (LY1)"),
-    (0x0416, 0x5302, "Thermalright screen (HID)"),
-    (0x0416, 0x5406, "Thermalright screen"),
-    (0x87AD, 0x70DB, "Thermalright screen"),
-    (0x0402, 0x3922, "Thermalright screen (SCSI)"),
+/// One of Thermalright's USB screens: its ids, its name, the protocol CrowShell speaks to it
+/// (`None`: not supported), and why not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Kind {
+    pub vendor: u16,
+    pub product: u16,
+    pub name: &'static str,
+    pub wire: Option<Wire>,
+    pub why: &'static str,
+}
+
+const fn kind(vendor: u16, product: u16, name: &'static str, wire: Option<Wire>) -> Kind {
+    Kind {
+        vendor,
+        product,
+        name,
+        wire,
+        why: "",
+    }
+}
+
+/// Speaks SCSI through Windows' storage driver (TRCC's `USBLCD.exe`, InfoPanel's
+/// `ScsiPanelDevice`): it would be opened as a disk, which takes an administrator, and sent
+/// vendor commands by a disk number; a wrong number sends them to a real disk.
+const SCSI: &str = "it speaks SCSI as a disk; that needs an administrator, and a mistake \
+                    would send its commands to a real disk";
+
+/// Thermalright's screens that are known (thermalright-trcc-linux `core/registry.py`,
+/// InfoPanel `ThermalrightPanelModelDatabase.SupportedDevices`), and what CrowShell does with
+/// them. The Frozen Vision 360 speaks over ADB (Android's debugging bridge): left out.
+pub const KNOWN: [Kind; 7] = [
+    kind(
+        VENDOR,
+        PRODUCT_LY,
+        "Thermalright Trofeo Vision",
+        Some(Wire::Ly),
+    ),
+    kind(
+        VENDOR,
+        PRODUCT_LY1,
+        "Thermalright Trofeo Vision (LY1)",
+        Some(Wire::Ly1),
+    ),
+    Kind {
+        why: "not spoken yet",
+        ..kind(0x0416, 0x5302, "Thermalright screen (HID)", None)
+    },
+    Kind {
+        why: "not spoken yet",
+        ..kind(0x0416, 0x5406, "Thermalright screen (ALi)", None)
+    },
+    Kind {
+        why: "not spoken yet",
+        ..kind(0x87AD, 0x70DB, "Thermalright screen", None)
+    },
+    Kind {
+        why: SCSI,
+        ..kind(0x0402, 0x3922, "Thermalright screen (SCSI)", None)
+    },
+    Kind {
+        why: SCSI,
+        ..kind(0x87CD, 0x70DB, "Thermalright screen (SCSI)", None)
+    },
 ];
 
 /// A screen that is connected.
@@ -74,12 +128,23 @@ pub struct Found {
     /// The interface of `GUID_DEVINTERFACE_USB_DEVICE`.
     pub path: String,
     pub name: &'static str,
+    pub kind: Kind,
 }
 
 impl Found {
     /// Whether CrowShell speaks to it.
     pub fn supported(&self) -> bool {
-        (self.vendor, self.product) == (VENDOR, PRODUCT_LY)
+        self.kind.wire.is_some()
+    }
+
+    /// The protocol it speaks, where CrowShell speaks it.
+    pub fn wire(&self) -> Option<Wire> {
+        self.kind.wire
+    }
+
+    /// Whether no screen of its ids was ever tried by CrowShell (only the LY bar was).
+    pub fn untested(&self) -> bool {
+        self.kind.wire != Some(Wire::Ly)
     }
 
     /// "0416:5408".
@@ -92,10 +157,9 @@ impl Found {
 /// `\\?\USB#VID_0416&PID_5408#202551DDCA23#{a5dcbf10-…}`.
 pub fn read_path(path: &str) -> Option<Found> {
     let (vendor, product) = crate::hid::ids_in(path)?;
-    let name = KNOWN
+    let kind = *KNOWN
         .iter()
-        .find(|k| (k.0, k.1) == (vendor, product))
-        .map(|k| k.2)?;
+        .find(|k| (k.vendor, k.product) == (vendor, product))?;
     let body = path.strip_prefix(r"\\?\").unwrap_or(path);
     let mut parts = body.split('#');
     let (bus, ids, serial) = (parts.next()?, parts.next()?, parts.next()?);
@@ -108,7 +172,8 @@ pub fn read_path(path: &str) -> Option<Found> {
         serial: serial.to_string(),
         instance: format!("USB\\{ids}\\{serial}").to_uppercase(),
         path: path.to_string(),
-        name,
+        name: kind.name,
+        kind,
     })
 }
 
@@ -221,6 +286,7 @@ pub fn refused(why: &str) -> crate::Error {
 
 /// The screen's two bulk pipes (of interface 0 in configuration 1, which WinUSB chose).
 pub struct Screen {
+    wire: Wire,
     file: HANDLE,
     usb: WINUSB_INTERFACE_HANDLE,
     out: u8,
@@ -229,14 +295,23 @@ pub struct Screen {
     waits: (u32, u32),
 }
 
-/// How long a write of the handshake, and of a picture, may take (InfoPanel's).
+/// How long a write of the handshake, and of a picture, may take (InfoPanel's), the latter
+/// longer for a large one (thermalright-trcc-linux: a quarter of a millisecond a byte on top).
 const HELLO_WRITE_MS: u32 = 5000;
 const WRITE_MS: u32 = 1000;
+
+fn write_ms(len: usize) -> u32 {
+    WRITE_MS.max((len / 4 + 100).min(30_000) as u32)
+}
 
 impl Screen {
     /// Opens a screen CrowShell speaks to. Never in a test of this crate.
     pub fn open(found: &Found) -> crate::Result<Self> {
-        if cfg!(test) || !found.supported() {
+        let wire = match found.wire() {
+            Some(w @ (Wire::Ly | Wire::Ly1 | Wire::Ali | Wire::Bulk)) => w,
+            _ => return Err(refused("this USB device is not opened")),
+        };
+        if cfg!(test) {
             return Err(refused("this USB device is not opened"));
         }
         // The interface WinUSB was given, else the device's own (which WinUSB answers on too
@@ -247,7 +322,7 @@ impl Screen {
             .chain([found.path.clone()]);
         let mut last = crate::Error::empty();
         for p in paths {
-            match Self::open_path(&p) {
+            match Self::open_path(&p, wire) {
                 Ok(s) => return Ok(s),
                 Err(e) => last = e,
             }
@@ -255,7 +330,7 @@ impl Screen {
         Err(last)
     }
 
-    fn open_path(path: &str) -> crate::Result<Self> {
+    fn open_path(path: &str, wire: Wire) -> crate::Result<Self> {
         let w = crate::wide(path);
         // SAFETY: a NUL-terminated path; the handle is ours (closed by drop).
         let file = unsafe {
@@ -270,6 +345,7 @@ impl Screen {
             )
         }?;
         let mut s = Self {
+            wire,
             file,
             usb: WINUSB_INTERFACE_HANDLE::default(),
             out: 0,
@@ -315,11 +391,14 @@ impl Screen {
     }
 
     fn write(&mut self, what: Checked<'_>) -> crate::Result<()> {
+        if what.wire() != self.wire {
+            return Err(refused("a packet of another protocol"));
+        }
         let b = what.bytes();
-        let ms = if b[0] == 0x02 {
+        let ms = if what.is_hello() {
             HELLO_WRITE_MS
         } else {
-            WRITE_MS
+            write_ms(b.len())
         };
         self.wait(Some(ms), None)?;
         let mut sent = 0u32;
@@ -349,6 +428,11 @@ impl Screen {
     /// The pipes: out and in.
     pub fn pipes(&self) -> (u8, u8) {
         (self.out, self.into)
+    }
+
+    /// The protocol it was opened for.
+    pub fn wire(&self) -> Wire {
+        self.wire
     }
 }
 
@@ -429,8 +513,11 @@ mod tests {
         assert_eq!(f.instance, r"USB\VID_0416&PID_5408\202551DDCA23");
         assert!(f.supported());
         assert_eq!(f.ids(), "0416:5408");
-        let other = read_path(&p.replace("5408", "5302")).unwrap();
-        assert!(!other.supported());
+        assert!(!f.untested());
+        let one = read_path(&p.replace("5408", "5409")).unwrap();
+        assert_eq!((one.wire(), one.untested()), (Some(Wire::Ly1), true));
+        let scsi = read_path(&p.replace("VID_0416&PID_5408", "VID_0402&PID_3922")).unwrap();
+        assert!(!scsi.supported() && !scsi.kind.why.is_empty());
         // Not one of Thermalright's screens, though of the same vendor; and odd paths.
         assert!(read_path(&p.replace("5408", "1234")).is_none());
         assert!(read_path(r"\\?\HID#VID_0416&PID_5408#1#{x}").is_none());
