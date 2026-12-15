@@ -372,7 +372,6 @@ impl Panel {
     }
 
     /// An RGB565 panel of this size, untested.
-    #[allow(dead_code)]
     pub(crate) const fn rgb565(name: &'static str, width: u32, height: u32, big: bool) -> Panel {
         Panel {
             name,

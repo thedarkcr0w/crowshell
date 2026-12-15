@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use crow_win32::usbscreen::{Hello, Link, Picture, Refused, Session, Trouble, Wire};
-use crow_win32::winusb::{self, Screen};
+use crow_win32::winusb::{self, Opened};
 
 /// What the thread is told.
 pub enum Ask {
@@ -60,7 +60,7 @@ impl Real {
 }
 
 impl Port for Real {
-    type Link = Screen;
+    type Link = Opened;
 
     fn here(&self) -> bool {
         self.found().is_some()
@@ -70,13 +70,13 @@ impl Port for Real {
         self.found().and_then(|f| f.wire()).unwrap_or_default()
     }
 
-    fn open(&mut self) -> crow_win32::Result<Screen> {
+    fn open(&mut self) -> crow_win32::Result<Opened> {
         // Never in a check.
         if cfg!(test) || std::env::var_os("CROWSHELL_TEST_MONITOR").is_some() {
             return Err(winusb::refused("USB screens are not opened in a check"));
         }
         let f = self.found().ok_or_else(crow_win32::Error::empty)?;
-        Screen::open(&f)
+        Opened::open(&f)
     }
 
     fn settle(&self) {

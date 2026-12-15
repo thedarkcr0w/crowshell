@@ -1,7 +1,9 @@
 //! The USB screens that are connected ([`find`]: by the configuration manager, never by
-//! opening them) and the link to one ([`Screen`]), through Windows' own WinUSB driver: the
-//! two bulk pipes of its first interface, nothing else. What goes over it is
-//! [`crate::usbscreen`]'s, and only what that checked.
+//! opening them) and the link to one ([`Opened`]): through Windows' own WinUSB driver, the
+//! two bulk pipes of its first interface, nothing else ([`Screen`]); or, for 0416:5302, its
+//! HID collection ([`crate::usbscreen::hid::HidScreen`], found as the child of the USB
+//! device: [`hid_path`]). What goes over them is [`crate::usbscreen`]'s, and only what that
+//! checked.
 //!
 //! - <https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/using-winusb-api-to-communicate-with-a-usb-device>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_initialize>
@@ -17,14 +19,20 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/cfgmgr32/nf-cfgmgr32-cm_open_devnode_key>
 //! - <https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/automatic-installation-of-winusb>
 //!   (`DeviceInterfaceGUIDs`, which the device's own descriptors give WinUSB)
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/cfgmgr32/nf-cfgmgr32-cm_get_parent>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/cfgmgr32/nf-cfgmgr32-cm_get_device_interface_propertyw>
+//! - <https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/hidsdi/nf-hidsdi-hidd_gethidguid>
 //!
 //! Blocking: worker threads only.
 
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW,
-    CM_Get_Device_Interface_ListW, CM_LOCATE_DEVNODE_NORMAL, CM_Open_DevNode_Key,
-    CM_REGISTRY_HARDWARE, CR_SUCCESS, RegDisposition_OpenExisting,
+    CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_PropertyW, CM_Get_Parent,
+    CM_LOCATE_DEVNODE_NORMAL, CM_Open_DevNode_Key, CM_REGISTRY_HARDWARE, CR_SUCCESS,
+    RegDisposition_OpenExisting,
 };
+use windows::Win32::Devices::HumanInterfaceDevice::HidD_GetHidGuid;
+use windows::Win32::Devices::Properties::{DEVPKEY_Device_InstanceId, DEVPROPTYPE};
 use windows::Win32::Devices::Usb::{
     PIPE_TRANSFER_TIMEOUT, USB_INTERFACE_DESCRIPTOR, UsbdPipeTypeBulk, WINUSB_INTERFACE_HANDLE,
     WINUSB_PIPE_INFORMATION, WinUsb_Free, WinUsb_GetOverlappedResult, WinUsb_Initialize,
@@ -44,6 +52,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{GUID, PCWSTR};
 
+use crate::usbscreen::hid::HidScreen;
 use crate::usbscreen::{Checked, Link, PRODUCT_LY, PRODUCT_LY1, VENDOR, Wire};
 
 /// `GUID_DEVINTERFACE_USB_DEVICE`
@@ -93,10 +102,7 @@ pub const KNOWN: [Kind; 7] = [
         "Thermalright Trofeo Vision (LY1)",
         Some(Wire::Ly1),
     ),
-    Kind {
-        why: "not spoken yet",
-        ..kind(0x0416, 0x5302, "Thermalright screen (HID)", None)
-    },
+    kind(0x0416, 0x5302, "Thermalright screen (HID)", Some(Wire::Hid)),
     Kind {
         why: "not spoken yet",
         ..kind(0x0416, 0x5406, "Thermalright screen (ALi)", None)
@@ -277,6 +283,109 @@ pub fn guids_in(text: &str) -> Vec<GUID> {
         .map(|s| s.trim().trim_start_matches('{').trim_end_matches('}'))
         .filter_map(|s| GUID::try_from(s).ok())
         .collect()
+}
+
+/// The instance id of the device an interface belongs to.
+fn instance_of(path: &str) -> Option<String> {
+    let w = crate::wide(path);
+    let mut buf = [0u16; 512];
+    let mut len = size_of_val(&buf) as u32;
+    let mut kind = DEVPROPTYPE::default();
+    // SAFETY: NUL-terminated path; the buffer holds `len` bytes.
+    let r = unsafe {
+        CM_Get_Device_Interface_PropertyW(
+            PCWSTR(w.as_ptr()),
+            &DEVPKEY_Device_InstanceId,
+            &mut kind,
+            Some(buf.as_mut_ptr().cast()),
+            &mut len,
+            0,
+        )
+    };
+    if r != CR_SUCCESS {
+        return None;
+    }
+    let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
+/// Whether a device is `instance` or lies below it, a few levels down (a composite device's
+/// interface, then its HID collection).
+fn below(id: &str, instance: &str) -> bool {
+    let Ok(mut node) = crate::devices::locate(id, CM_LOCATE_DEVNODE_NORMAL) else {
+        return false;
+    };
+    for _ in 0..3 {
+        let mut up = 0u32;
+        // SAFETY: a plain call with a local out-pointer.
+        if unsafe { CM_Get_Parent(&mut up, node, 0) } != CR_SUCCESS {
+            return false;
+        }
+        node = up;
+        let id = crate::devices::node_property(node, &DEVPKEY_Device_InstanceId)
+            .and_then(|b| crate::devices::strings(&b).into_iter().next());
+        if id.is_some_and(|id| id.eq_ignore_ascii_case(instance)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The HID collection of a screen that is found: of its ids, below its USB device. Nothing is
+/// opened.
+pub fn hid_path(found: &Found) -> Option<String> {
+    // SAFETY: no arguments.
+    let class = unsafe { HidD_GetHidGuid() };
+    crate::hid::interfaces(&class)
+        .into_iter()
+        .filter(|p| crate::hid::ids_in(p) == Some((found.vendor, found.product)))
+        .find(|p| instance_of(p).is_some_and(|id| below(&id, &found.instance)))
+}
+
+/// A screen that is open, by its protocol's way.
+pub enum Opened {
+    Usb(Screen),
+    Hid(HidScreen),
+}
+
+impl Opened {
+    /// Opens a screen CrowShell speaks to. Never in a test of this crate.
+    pub fn open(found: &Found) -> crate::Result<Self> {
+        match found.wire() {
+            Some(Wire::Hid) => {
+                if cfg!(test) {
+                    return Err(refused("this USB device is not opened"));
+                }
+                let path =
+                    hid_path(found).ok_or_else(|| refused("its HID collection is not there"))?;
+                HidScreen::open(&path).map(Opened::Hid)
+            }
+            _ => Screen::open(found).map(Opened::Usb),
+        }
+    }
+}
+
+impl Link for Opened {
+    fn put(&mut self, what: Checked<'_>) -> crate::Result<()> {
+        match self {
+            Opened::Usb(s) => s.put(what),
+            Opened::Hid(s) => s.put(what),
+        }
+    }
+
+    fn get(&mut self, into: &mut [u8], ms: u32) -> crate::Result<usize> {
+        match self {
+            Opened::Usb(s) => s.get(into, ms),
+            Opened::Hid(s) => s.get(into, ms),
+        }
+    }
+
+    fn exchange(&mut self, what: Checked<'_>, into: &mut [u8], ms: u32) -> crate::Result<usize> {
+        match self {
+            Opened::Usb(s) => s.exchange(what, into, ms),
+            Opened::Hid(s) => s.exchange(what, into, ms),
+        }
+    }
 }
 
 /// An error that says why a screen is not opened.
@@ -535,6 +644,10 @@ mod tests {
     fn nothing_is_opened_in_a_test() {
         let p = r"\\?\USB#VID_0416&PID_5408#X#{a5dcbf10-6530-11d2-901f-00c04fb951ed}";
         assert!(Screen::open(&read_path(p).unwrap()).is_err());
+        assert!(Opened::open(&read_path(p).unwrap()).is_err());
+        let hid = read_path(&p.replace("5408", "5302")).unwrap();
+        assert_eq!(hid.wire(), Some(Wire::Hid));
+        assert!(Screen::open(&hid).is_err() && Opened::open(&hid).is_err());
     }
 
     #[test]
