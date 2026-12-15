@@ -190,7 +190,13 @@ impl VideoFilter {
         // SAFETY: our own sink and frame.
         match unsafe { (a.av_buffersink_get_frame)(self.sink, f.0) } {
             EAGAIN | EOF => Ok(false),
-            r => check(r).map(|_| true),
+            r => {
+                check(r)?;
+                // Its time is in the filter's time base: what the decoder guessed was not.
+                // SAFETY: our own frame, just filled.
+                unsafe { (*f.0).best_effort_timestamp = (*f.0).pts };
+                Ok(true)
+            }
         }
     }
 

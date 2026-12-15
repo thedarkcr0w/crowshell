@@ -142,6 +142,11 @@ pub trait App: 'static {
     fn menu_at(&self) -> Option<(f32, f32)> {
         None
     }
+    /// Whether the window has no title bar now (a film in full screen): no buttons are drawn
+    /// in its corner, and it is dragged by nothing.
+    fn bare(&self) -> bool {
+        false
+    }
 }
 
 /// What an app has to work with when something happens.
@@ -905,6 +910,7 @@ impl<A: App> Host<A> {
     }
 
     fn paint(&mut self, win: Win) {
+        let bare = self.app.bare();
         let Host {
             app,
             r,
@@ -928,7 +934,9 @@ impl<A: App> Host<A> {
                 if let Some((at, _)) = hits.iter().rev().find(|h| Some(h.1) == *keyed) {
                     c.stroke_round_rect(at.inset(-1.0, -1.0), 9.0, TEXT, 2.0);
                 }
-                caption.draw(c, win);
+                if !bare {
+                    caption.draw(c, win);
+                }
             })
         });
         match drawn {
@@ -955,6 +963,13 @@ fn create_menu(class: &str) -> crow_win32::Result<(Window, WindowClass, menu::Ma
 
 impl<A: App> WindowHandler for Host<A> {
     fn on_message(&mut self, win: Win, m: Msg) -> Option<isize> {
+        if m.id == WM_NCHITTEST && self.app.bare() {
+            let (sx, sy) = m.point();
+            let (x, y) = win.screen_to_client(sx, sy);
+            let (w, h) = win.client_size_px();
+            let inside = x >= 0 && y >= 0 && x < w as i32 && y < h as i32;
+            return inside.then_some(HTCLIENT);
+        }
         let Host { caption, hits, .. } = self;
         if let Some(r) = caption.on_message(win, &m, |x, y| find(hits, x, y).is_some()) {
             return Some(r);
@@ -1387,6 +1402,37 @@ impl<A: App> Driver<'_, A> {
         self.tell(Ev::Up { x, y, button });
         let _ = self.draw();
     }
+}
+
+/// Draws a part of an app as a picture of its own (premultiplied BGRA), as its window would:
+/// for what another thread shows over what it draws itself (a film). `area` is in the
+/// window's DIPs, and `f` draws in the window's places; what it notes as hits is forgotten.
+pub fn layer(
+    r: &Renderer,
+    st: &Styles,
+    area: Rect,
+    dpi: u32,
+    hover: Option<Id>,
+    f: impl FnOnce(&mut Ui<'_, '_>),
+) -> crow_render::Result<crow_render::Pixels> {
+    let px = |v: f32| (dpi::to_px(v, dpi).max(1)) as u32;
+    let mut hits = Vec::new();
+    let mut asked = Asked::default();
+    r.pixels(px(area.w), px(area.h), dpi, |c| {
+        c.moved(-area.x, -area.y, |c| {
+            f(&mut Ui {
+                c,
+                r,
+                st,
+                hover,
+                down: None,
+                opaque: true,
+                hits: &mut hits,
+                asked: &mut asked,
+                clip: None,
+            })
+        })
+    })
 }
 
 /// The path snapshots are drawn to, when that is what the program was started for; the

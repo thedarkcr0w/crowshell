@@ -61,6 +61,20 @@ fn offers_d3d11(a: &Api, codec: *const AVCodec) -> bool {
 impl Decoder {
     /// A decoder for a stream of an input.
     pub fn open(input: &Input, stream: usize, accel: Accel<'_>) -> Result<Self> {
+        Self::open_with(input, stream, accel, None)
+    }
+
+    /// A decoder of text subtitles written in a code page (`"CP1252"`), not UTF-8.
+    pub fn open_subtitles(input: &Input, stream: usize, charset: Option<&str>) -> Result<Self> {
+        Self::open_with(input, stream, Accel::Software { threads: 1 }, charset)
+    }
+
+    fn open_with(
+        input: &Input,
+        stream: usize,
+        accel: Accel<'_>,
+        charset: Option<&str>,
+    ) -> Result<Self> {
         let a = api()?;
         let s = input
             .stream_raw(stream)
@@ -123,6 +137,10 @@ impl Decoder {
                     (*ctx).thread_count = 0;
                     (*ctx).thread_type = (FF_THREAD_FRAME | FF_THREAD_SLICE) as c_int;
                 }
+            }
+            if let Some(cs) = charset {
+                let v = c(cs);
+                check((a.av_opt_set)(ctx.cast(), c"sub_charenc".as_ptr(), v.as_ptr(), 0))?;
             }
             check((a.avcodec_open2)(ctx, codec, core::ptr::null_mut()))?;
             Ok(d.take())
