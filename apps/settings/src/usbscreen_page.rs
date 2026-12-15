@@ -22,7 +22,7 @@ use crow_theme::window::CARD;
 use crow_theme::{FAINT, FONT};
 use crow_win32::Win;
 use crow_win32::signal::Signal;
-use crow_win32::usbscreen::Panel;
+use crow_win32::usbscreen::{Panel, Wire};
 use crow_win32::winusb::{self, Found};
 
 use crate::page::{
@@ -415,12 +415,15 @@ impl Rows {
         rows
     }
 
-    /// Whether the chosen screen lets the user choose fewer rows (the bar, until it said what
-    /// it is, does).
+    /// Whether the chosen screen lets the user choose fewer rows (an LY bar, until it said
+    /// what it is, does; the others don't).
     fn has_short(&self, cfg: &Screen) -> bool {
         match self.state.get(&cfg.serial) {
             Some(x) if x.width > 0 && x.height > 0 => x.short > 0 && x.short < x.height,
-            _ => true,
+            _ => self
+                .chosen()
+                .and_then(|s| s.found)
+                .is_none_or(|f| f.wire() == Some(Wire::Ly)),
         }
     }
 
