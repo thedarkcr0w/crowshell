@@ -10,7 +10,7 @@ it comes. The version is the workspace's, in Cargo.toml ([workspace.package] ver
 the one every program says it is (crow_config::CROWSHELL_VERSION).
 
 The ZIP has one folder, CrowShell-<version>, with bin\ (the programs), install.ps1, Setup.cmd,
-Uninstall.cmd, version.txt and Read me.txt. Settings > About downloads it, checks its SHA-256
+Uninstall.cmd, version.txt, LICENSE and Read me.txt. Settings > About downloads it, checks its SHA-256
 (GitHub's digest of the asset, else the .sha256 file), and runs install.ps1 -From bin with
 nothing else: the settings of the user who updates stay as they are.
 
@@ -64,6 +64,8 @@ $bin = Join-Path $folder 'bin'
 New-Item -ItemType Directory -Force -Path $bin | Out-Null
 foreach ($a in $apps) { Copy-Item (Join-Path $Release "$a.exe") $bin }
 Copy-Item $install $folder
+# The license goes with the programs: CC BY-NC-SA 4.0 asks that it does.
+Copy-Item (Join-Path $repo 'LICENSE') $folder
 Set-Content (Join-Path $folder 'version.txt') $version -Encoding ascii -NoNewline
 
 # Batch files are written in the console's code page; these are plain ASCII. No -Settings: a
@@ -98,6 +100,9 @@ Windows may say it protected the PC, because the programs are not signed: "More 
 Later versions: CrowShell Settings, About, "Check for updates".
 Whether CrowShell starts beside Explorer or in its place is chosen in CrowShell Settings, Dock.
 To take it away again: Uninstall.cmd.
+
+CrowShell is licensed under CC BY-NC-SA 4.0 (LICENSE): use it, change it and share it, with
+credit, not commercially, and under the same license.
 "@ | Set-Content (Join-Path $folder 'Read me.txt') -Encoding utf8
 
 # Windows' tar writes ZIPs with forward slashes, which every unpacker reads (Compress-Archive
