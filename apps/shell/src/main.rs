@@ -111,6 +111,7 @@ mod theme;
 mod tray_icons;
 mod tray_panel;
 mod tricks;
+mod updates;
 
 use std::process::ExitCode;
 
@@ -4472,6 +4473,10 @@ impl WindowHandler for App {
                 if let Some(a) = a {
                     win.post(NOTIFY_WINKEY, a.to_wparam(), 0);
                 }
+                Some(0)
+            }
+            id if id == updates::found_message() && id != 0 => {
+                self.tell_of_update(win);
                 Some(0)
             }
             id if id == self.forget_copies && id != 0 => {

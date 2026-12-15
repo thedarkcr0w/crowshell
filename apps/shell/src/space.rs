@@ -76,6 +76,7 @@ impl App {
         }
         self.space_hour = Some(hour);
         self.look_for_shortcut_keys(win);
+        self.look_for_updates(win);
         // Explorer says it itself; and there is more urgent work at the start.
         if first || self.explorer || !self.settings.space_banners {
             return;
