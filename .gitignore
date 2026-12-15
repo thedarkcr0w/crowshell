@@ -8,3 +8,4 @@
 
 # Agents' working copies
 /.claude/worktrees/
+/vendor
