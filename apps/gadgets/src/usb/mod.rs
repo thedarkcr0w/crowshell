@@ -263,6 +263,9 @@ impl WindowHandler for Slot {
     }
 }
 
+/// What a kept picture was made for: size, turn, color, brightness.
+type MadeFor = (u32, u32, u32, u32, u32);
+
 /// One screen that is drawn on.
 struct Strip {
     key: usize,
@@ -275,7 +278,7 @@ struct Strip {
     /// What the screen's answer said it is; nothing is drawn before it came.
     panel: Option<Panel>,
     /// The picture that was sent, and what it was made for: size, turn, color, brightness.
-    picture: Option<(Kept, (u32, u32, u32, u32, u32))>,
+    picture: Option<(Kept, MadeFor)>,
     /// Each gadget as it is in the picture.
     parts: Vec<Part>,
     /// Gadgets that changed since.

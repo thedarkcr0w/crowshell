@@ -307,7 +307,7 @@ fn film(
     pace.start(wall());
     let (mut paused, mut last) = (false, 0.0);
     loop {
-        let Some(t) = stills.next()? else {
+        let Some(t) = stills.read()? else {
             if !b.looped {
                 // It stays on its last picture.
                 while wait(rx, Duration::from_secs(3600), &mut paused) {}
@@ -469,7 +469,9 @@ mod tests {
     }
 
     /// The first picture of a background, waited for (a moving one's comes from its thread).
-    fn first(back: &Back) -> Option<((u32, u32), (u32, u32), usize)> {
+    type Seen = ((u32, u32), (u32, u32), usize);
+
+    fn first(back: &Back) -> Option<Seen> {
         for _ in 0..100 {
             let got = back.with(|f| f.map(|f| (f.size, f.at, f.data.len())));
             if got.is_some() {

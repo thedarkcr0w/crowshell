@@ -20,6 +20,9 @@ use crate::{Pixels, Renderer, Result};
 /// The largest GIF canvas that is read (its frames are composed on it): 16 megapixels.
 const MOST_CANVAS: u64 = 16 * 1024 * 1024;
 
+/// A frame's disposal, its part of the canvas, and what was there before it (disposal 3).
+type After = (u32, (u32, u32, u32, u32), Option<Vec<u8>>);
+
 /// An animated GIF, read a frame at a time.
 pub struct Gif {
     decoder: IWICBitmapDecoder,
@@ -28,7 +31,7 @@ pub struct Gif {
     canvas: Pixels,
     /// What the last frame asked to be done after it was shown: clear its part (2), or put
     /// back what was there before it (3, with that part).
-    after: Option<(u32, (u32, u32, u32, u32), Option<Vec<u8>>)>,
+    after: Option<After>,
 }
 
 impl Renderer {

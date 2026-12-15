@@ -107,6 +107,9 @@ struct Entry {
     m: f32,
 }
 
+/// Every gadget there is to choose, by key, and the PNG they are in.
+type Palette = (Vec<(String, Entry)>, Vec<u8>);
+
 /// What the program that draws made for the editor.
 #[derive(Clone, Debug, Default)]
 struct Drawn {
@@ -119,7 +122,7 @@ struct Drawn {
     back: Vec<u8>,
     sheet: Vec<u8>,
     /// Every gadget there is to choose, by key, once.
-    palette: Option<(Vec<(String, Entry)>, Vec<u8>)>,
+    palette: Option<Palette>,
 }
 
 /// `parts.txt` (pure): the note, the screen's gadgets and the ones to choose.
