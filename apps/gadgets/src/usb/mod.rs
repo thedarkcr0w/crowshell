@@ -1,4 +1,5 @@
-//! Gadgets on USB screens that are no display of Windows' (Thermalright's Trofeo Vision bar):
+//! Gadgets on USB screens that are no display of Windows' (Thermalright's Trofeo Vision bar
+//! and the other screens of `crow_win32::usbscreen`):
 //! `crowshell-gadgets --usb-screen`, a process of its own with no window that is ever shown,
 //! which the dock starts when a screen is on in Settings (`usbscreen.ini`).
 //!
@@ -6,8 +7,11 @@
 //! its own ([`Slot`]), which gets its timers, the PC's readings ([`crate::live`]) and what its
 //! workers send, as a gadget's frame does. When one of them changes, the strip is drawn again
 //! ([`compose`]: their own drawing, side by side on black), at most as often as the user
-//! allows, turned and darkened as they said, made a JPEG, and handed to the screen's thread
-//! ([`device`]), which sends it and sends the last one again within a second.
+//! allows, turned and darkened as they said, made a JPEG (or RGB565, for the screens that take
+//! that), and handed to the screen's thread ([`device`]), which sends it and sends the last
+//! one again within a second. The strip is drawn at the size the screen's answer named
+//! (standing screens upright, square ones in the square, round ones too); until it answered,
+//! nothing is drawn.
 //!
 //! Nothing is drawn or sent while the display is off or the PC is locked: the screen shows its
 //! own logo then. Without a screen that is on, the process ends.
@@ -28,7 +32,7 @@ use crow_win32::power::{DisplayWatch, display_on};
 use crow_win32::process::Only;
 use crow_win32::session::{self, LockWatch};
 use crow_win32::signal::{DeviceWatch, Signal, wait_any};
-use crow_win32::usbscreen::{MOST_JPEG, Panel, dim, turn};
+use crow_win32::usbscreen::{Format, Panel, Picture, dim, rgb565, turn};
 use crow_win32::{Msg, PxRect, Win, Window, WindowClass, WindowHandler, WindowKind, WindowOptions};
 
 use crate::designs;
@@ -100,13 +104,27 @@ fn pieces(kit: &Kit, cfg: &Screen, sample: bool) -> Pieces {
 }
 
 /// The size a strip is drawn at, before it is turned.
-fn canvas(cfg: &Screen, auto: u32) -> (u32, u32, u32) {
-    let p = Panel::BAR;
+fn canvas(cfg: &Screen, p: &Panel, auto: u32) -> (u32, u32, u32) {
     let degrees = cfg.turn.unwrap_or(auto);
-    let rows = p.rows(cfg.short);
+    let (w, h) = p.wire(cfg.short);
     match degrees {
-        90 | 270 => (rows, p.width, degrees),
-        _ => (p.width, rows, degrees),
+        90 | 270 => (h, w, degrees),
+        _ => (w, h, degrees),
+    }
+}
+
+/// The screen a snapshot draws for: what the program that draws found out about it, else the
+/// 9.16" bar.
+fn seen_panel(seen: Option<&usbscreen::Seen>) -> Panel {
+    match seen {
+        Some(s) if s.width > 0 && s.height > 0 => Panel {
+            width: s.width,
+            height: s.height,
+            short: if s.short > 0 { s.short } else { s.height },
+            base: s.base,
+            ..Panel::BAR
+        },
+        _ => Panel::BAR,
     }
 }
 
@@ -124,20 +142,31 @@ fn draw(kit: &Kit, cfg: &Screen, pieces: &Pieces, (w, h): (u32, u32), test: bool
 }
 
 /// A drawn strip as the screen takes it: turned, a JPEG under [`CAP`] where the quality
-/// allows, never one the screen would drop.
-fn frame(kit: &Kit, cfg: &Screen, p: &Pixels, degrees: u32) -> Option<Vec<u8>> {
+/// allows, never one the screen would drop; or its pixels, for a screen that takes them.
+fn frame(kit: &Kit, cfg: &Screen, panel: &Panel, p: &Pixels, degrees: u32) -> Option<Picture> {
     let (data, width, height) = turn(&p.data, p.width, p.height, degrees);
-    let turned = Pixels {
+    let bytes = match panel.format {
+        Format::Rgb565 { big } => rgb565(&data, big),
+        Format::Jpeg => {
+            let turned = Pixels {
+                width,
+                height,
+                data,
+            };
+            let (j, _) = kit
+                .r
+                .jpeg_within(&turned, cfg.quality, CAP.min(panel.most))
+                .inspect_err(|e| eprintln!("USB screen picture not made: {e}"))
+                .ok()?;
+            (j.len() <= panel.most).then_some(j)?
+        }
+    };
+    Some(Picture {
         width,
         height,
-        data,
-    };
-    let (j, _) = kit
-        .r
-        .jpeg_within(&turned, cfg.quality, CAP)
-        .inspect_err(|e| eprintln!("USB screen picture not made: {e}"))
-        .ok()?;
-    (j.len() <= MOST_JPEG).then_some(j)
+        format: panel.format,
+        bytes,
+    })
 }
 
 /// A gadget's hidden window: what its frame is on the desktop, without the drawing.
@@ -217,6 +246,8 @@ struct Strip {
     tx: Sender<Ask>,
     /// The turn the screen's answer asks for.
     auto: u32,
+    /// What the screen's answer said it is; nothing is drawn before it came.
+    panel: Option<Panel>,
     /// When the last picture was drawn, and whether another one waits for its turn.
     last: Option<Instant>,
     due: bool,
@@ -279,6 +310,7 @@ impl Host {
             slots: Vec::new(),
             tx,
             auto,
+            panel: None,
             last: None,
             due: false,
             test_until: None,
@@ -370,13 +402,16 @@ impl Host {
             }
             return;
         }
+        let Some(panel) = s.panel else {
+            return;
+        };
         s.due = false;
         s.last = Some(now);
-        let (w, h, degrees) = canvas(&s.cfg, s.auto);
+        let (w, h, degrees) = canvas(&s.cfg, &panel, s.auto);
         let kit = &self.shared.kit;
         let p = draw(kit, &s.cfg, &s.pieces, (w, h), testing);
-        if let Some(j) = frame(kit, &s.cfg, &p, degrees) {
-            let _ = s.tx.send(Ask::Frame(Arc::new(j)));
+        if let Some(pic) = frame(kit, &s.cfg, &panel, &p, degrees) {
+            let _ = s.tx.send(Ask::Frame(Arc::new(pic)));
         }
     }
 
@@ -409,10 +444,22 @@ impl Host {
             let before = seen.clone();
             match said {
                 Said::Hello(h) => {
+                    let panel = h.panel();
                     seen.name = h.name();
                     seen.turn = h.turn();
+                    let p = panel.unwrap_or(Panel {
+                        width: 0,
+                        height: 0,
+                        short: 0,
+                        base: 0,
+                        ..Panel::BAR
+                    });
+                    (seen.width, seen.height, seen.short, seen.base) =
+                        (p.width, p.height, p.short, p.base);
+                    seen.untested = panel.is_none_or(|p| p.untested);
                     if let Some(s) = self.strips.iter_mut().find(|s| s.cfg.serial == serial) {
                         s.auto = h.turn();
+                        s.panel = panel;
                         win.post(COMPOSE, s.key, 0);
                     }
                 }
@@ -622,8 +669,10 @@ pub fn snapshot(out: &str, serial: Option<&str>, test: bool) -> crow_win32::Resu
             .unwrap_or_else(|| Screen::new("demo")),
     };
     let kit = Kit::new()?;
-    let auto = State::load().get(&cfg.serial).map_or(0, |s| s.turn);
-    let (w, h, _) = canvas(&cfg, auto);
+    let state = State::load();
+    let seen = state.get(&cfg.serial);
+    let auto = seen.map_or(0, |s| s.turn);
+    let (w, h, _) = canvas(&cfg, &seen_panel(seen), auto);
     let p = draw(&kit, &cfg, &pieces(&kit, &cfg, true), (w, h), test);
     kit.r.save(&p, out)?;
     println!("USB screen snapshot {out}");
@@ -645,14 +694,37 @@ mod tests {
     #[test]
     fn canvases_turn() {
         let mut cfg = Screen::new("x");
-        assert_eq!(canvas(&cfg, 0), (1920, 462, 0));
-        assert_eq!(canvas(&cfg, 180), (1920, 462, 180));
+        let bar = Panel::BAR;
+        assert_eq!(canvas(&cfg, &bar, 0), (1920, 462, 0));
+        assert_eq!(canvas(&cfg, &bar, 180), (1920, 462, 180));
         cfg.short = false;
-        assert_eq!(canvas(&cfg, 180), (1920, 480, 180));
+        assert_eq!(canvas(&cfg, &bar, 180), (1920, 480, 180));
         cfg.turn = Some(90);
-        assert_eq!(canvas(&cfg, 180), (480, 1920, 90));
+        assert_eq!(canvas(&cfg, &bar, 180), (480, 1920, 90));
         cfg.turn = Some(0);
-        assert_eq!(canvas(&cfg, 180), (1920, 480, 0));
+        assert_eq!(canvas(&cfg, &bar, 180), (1920, 480, 0));
+        // A panel sent standing (the 6.86" at SUB 2: 480 x 1280, turned a quarter) is drawn
+        // lying, as it is seen; one turned by hand is drawn upright.
+        let standing = Panel {
+            width: 1280,
+            height: 480,
+            short: 480,
+            base: 90,
+            ..bar
+        };
+        cfg.turn = None;
+        assert_eq!(canvas(&cfg, &standing, 90), (1280, 480, 90));
+        cfg.turn = Some(0);
+        assert_eq!(canvas(&cfg, &standing, 90), (480, 1280, 0));
+        // A snapshot without an answer draws for the bar; with one, for that screen.
+        assert_eq!(seen_panel(None), bar);
+        let seen = usbscreen::Seen {
+            width: 320,
+            height: 240,
+            base: 90,
+            ..Default::default()
+        };
+        assert_eq!(seen_panel(Some(&seen)).wire(true), (240, 320));
     }
 
     #[test]
@@ -663,15 +735,34 @@ mod tests {
         cfg.brightness = 50;
         let pieces = pieces(&kit, &cfg, true);
         assert_eq!(pieces.len(), cfg.gadgets.len());
-        let (w, h, degrees) = canvas(&cfg, 180);
+        let bar = Panel::BAR;
+        let (w, h, degrees) = canvas(&cfg, &bar, 180);
         let p = draw(&kit, &cfg, &pieces, (w, h), false);
         assert_eq!((p.width, p.height), (1920, 462));
         // Half as bright: nothing brighter than half.
         assert!(p.data.chunks(4).all(|c| c[..3].iter().all(|v| *v <= 128)));
-        let j = frame(&kit, &cfg, &p, degrees).unwrap();
-        assert!(j.len() <= CAP && j.starts_with(&[0xFF, 0xD8]));
+        let j = frame(&kit, &cfg, &bar, &p, degrees).unwrap();
+        assert!(j.bytes.len() <= CAP && j.bytes.starts_with(&[0xFF, 0xD8]));
+        assert!(bar.fits(&j));
         let t = draw(&kit, &cfg, &pieces, (480, 1920), true);
-        let j = frame(&kit, &cfg, &t, 90).unwrap();
-        assert!(j.len() <= CAP);
+        let j = frame(&kit, &cfg, &bar, &t, 90).unwrap();
+        assert!(j.bytes.len() <= CAP && bar.fits(&j));
+        // A screen of RGB565 pixels, square.
+        let small = Panel {
+            width: 320,
+            height: 320,
+            short: 320,
+            format: Format::Rgb565 { big: true },
+            most: 320 * 320 * 2,
+            ..bar
+        };
+        let (w, h, degrees) = canvas(&cfg, &small, 0);
+        let p = draw(&kit, &cfg, &pieces, (w, h), true);
+        let j = frame(&kit, &cfg, &small, &p, degrees).unwrap();
+        assert_eq!(
+            (j.width, j.height, j.bytes.len()),
+            (320, 320, 320 * 320 * 2)
+        );
+        assert!(small.fits(&j));
     }
 }

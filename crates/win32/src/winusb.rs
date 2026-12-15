@@ -1,7 +1,9 @@
 //! The USB screens that are connected ([`find`]: by the configuration manager, never by
-//! opening them) and the link to one ([`Screen`]), through Windows' own WinUSB driver: the
-//! two bulk pipes of its first interface, nothing else. What goes over it is
-//! [`crate::usbscreen`]'s, and only what that checked.
+//! opening them) and the link to one ([`Opened`]): through Windows' own WinUSB driver, the
+//! two bulk pipes of its first interface, nothing else ([`Screen`]); or, for 0416:5302, its
+//! HID collection ([`crate::usbscreen::hid::HidScreen`], found as the child of the USB
+//! device: [`hid_path`]). What goes over them is [`crate::usbscreen`]'s, and only what that
+//! checked.
 //!
 //! - <https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/using-winusb-api-to-communicate-with-a-usb-device>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_initialize>
@@ -11,25 +13,32 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_readpipe>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_setpipepolicy>
 //! - <https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/winusb-functions-for-pipe-policy-modification>
+//!   (`PIPE_TRANSFER_TIMEOUT`; `SHORT_PACKET_TERMINATE`, for 87AD:70DB's pictures only)
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getoverlappedresult>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_free>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/cfgmgr32/nf-cfgmgr32-cm_get_device_interface_listw>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/cfgmgr32/nf-cfgmgr32-cm_open_devnode_key>
 //! - <https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/automatic-installation-of-winusb>
 //!   (`DeviceInterfaceGUIDs`, which the device's own descriptors give WinUSB)
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/cfgmgr32/nf-cfgmgr32-cm_get_parent>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/cfgmgr32/nf-cfgmgr32-cm_get_device_interface_propertyw>
+//! - <https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/hidsdi/nf-hidsdi-hidd_gethidguid>
 //!
 //! Blocking: worker threads only.
 
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW,
-    CM_Get_Device_Interface_ListW, CM_LOCATE_DEVNODE_NORMAL, CM_Open_DevNode_Key,
-    CM_REGISTRY_HARDWARE, CR_SUCCESS, RegDisposition_OpenExisting,
+    CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_PropertyW, CM_Get_Parent,
+    CM_LOCATE_DEVNODE_NORMAL, CM_Open_DevNode_Key, CM_REGISTRY_HARDWARE, CR_SUCCESS,
+    RegDisposition_OpenExisting,
 };
+use windows::Win32::Devices::HumanInterfaceDevice::HidD_GetHidGuid;
+use windows::Win32::Devices::Properties::{DEVPKEY_Device_InstanceId, DEVPROPTYPE};
 use windows::Win32::Devices::Usb::{
-    PIPE_TRANSFER_TIMEOUT, USB_INTERFACE_DESCRIPTOR, UsbdPipeTypeBulk, WINUSB_INTERFACE_HANDLE,
-    WINUSB_PIPE_INFORMATION, WinUsb_Free, WinUsb_GetOverlappedResult, WinUsb_Initialize,
-    WinUsb_QueryInterfaceSettings, WinUsb_QueryPipe, WinUsb_ReadPipe, WinUsb_SetPipePolicy,
-    WinUsb_WritePipe,
+    PIPE_TRANSFER_TIMEOUT, SHORT_PACKET_TERMINATE, USB_INTERFACE_DESCRIPTOR, UsbdPipeTypeBulk,
+    WINUSB_INTERFACE_HANDLE, WINUSB_PIPE_INFORMATION, WinUsb_Free, WinUsb_GetOverlappedResult,
+    WinUsb_Initialize, WinUsb_QueryInterfaceSettings, WinUsb_QueryPipe, WinUsb_ReadPipe,
+    WinUsb_SetPipePolicy, WinUsb_WritePipe,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE,
@@ -44,21 +53,67 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{GUID, PCWSTR};
 
-use crate::usbscreen::{Checked, Link, PRODUCT_LY, VENDOR};
+use crate::usbscreen::hid::HidScreen;
+use crate::usbscreen::{Checked, Link, PRODUCT_LY, PRODUCT_LY1, VENDOR, Wire};
 
 /// `GUID_DEVINTERFACE_USB_DEVICE`
 /// <https://learn.microsoft.com/en-us/windows-hardware/drivers/install/guid-devinterface-usb-device>
 const USB_DEVICE: GUID = GUID::from_u128(0xA5DCBF10_6530_11D2_901F_00C04FB951ED);
 
-/// Thermalright's screens that are known, and what they are: only the first one is spoken to.
-/// The others speak other protocols, or this one with differences nobody has tried.
-pub const KNOWN: [(u16, u16, &str); 6] = [
-    (VENDOR, PRODUCT_LY, "Trofeo Vision"),
-    (0x0416, 0x5409, "Trofeo Vision (LY1)"),
-    (0x0416, 0x5302, "Thermalright screen (HID)"),
-    (0x0416, 0x5406, "Thermalright screen"),
-    (0x87AD, 0x70DB, "Thermalright screen"),
-    (0x0402, 0x3922, "Thermalright screen (SCSI)"),
+/// One of Thermalright's USB screens: its ids, its name, the protocol CrowShell speaks to it
+/// (`None`: not supported), and why not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Kind {
+    pub vendor: u16,
+    pub product: u16,
+    pub name: &'static str,
+    pub wire: Option<Wire>,
+    pub why: &'static str,
+}
+
+const fn kind(vendor: u16, product: u16, name: &'static str, wire: Option<Wire>) -> Kind {
+    Kind {
+        vendor,
+        product,
+        name,
+        wire,
+        why: "",
+    }
+}
+
+/// Speaks SCSI through Windows' storage driver (TRCC's `USBLCD.exe`, InfoPanel's
+/// `ScsiPanelDevice`): it would be opened as a disk, which takes an administrator, and sent
+/// vendor commands by a disk number; a wrong number sends them to a real disk.
+const SCSI: &str = "it speaks SCSI as a disk; that needs an administrator, and a mistake \
+                    would send its commands to a real disk";
+
+/// Thermalright's screens that are known (thermalright-trcc-linux `core/registry.py`,
+/// InfoPanel `ThermalrightPanelModelDatabase.SupportedDevices`), and what CrowShell does with
+/// them. The Frozen Vision 360 speaks over ADB (Android's debugging bridge): left out.
+pub const KNOWN: [Kind; 7] = [
+    kind(
+        VENDOR,
+        PRODUCT_LY,
+        "Thermalright Trofeo Vision",
+        Some(Wire::Ly),
+    ),
+    kind(
+        VENDOR,
+        PRODUCT_LY1,
+        "Thermalright Trofeo Vision (LY1)",
+        Some(Wire::Ly1),
+    ),
+    kind(0x0416, 0x5302, "Thermalright screen (HID)", Some(Wire::Hid)),
+    kind(0x0416, 0x5406, "Thermalright screen (ALi)", Some(Wire::Ali)),
+    kind(0x87AD, 0x70DB, "Thermalright screen", Some(Wire::Bulk)),
+    Kind {
+        why: SCSI,
+        ..kind(0x0402, 0x3922, "Thermalright screen (SCSI)", None)
+    },
+    Kind {
+        why: SCSI,
+        ..kind(0x87CD, 0x70DB, "Thermalright screen (SCSI)", None)
+    },
 ];
 
 /// A screen that is connected.
@@ -74,12 +129,23 @@ pub struct Found {
     /// The interface of `GUID_DEVINTERFACE_USB_DEVICE`.
     pub path: String,
     pub name: &'static str,
+    pub kind: Kind,
 }
 
 impl Found {
     /// Whether CrowShell speaks to it.
     pub fn supported(&self) -> bool {
-        (self.vendor, self.product) == (VENDOR, PRODUCT_LY)
+        self.kind.wire.is_some()
+    }
+
+    /// The protocol it speaks, where CrowShell speaks it.
+    pub fn wire(&self) -> Option<Wire> {
+        self.kind.wire
+    }
+
+    /// Whether no screen of its ids was ever tried by CrowShell (only the LY bar was).
+    pub fn untested(&self) -> bool {
+        self.kind.wire != Some(Wire::Ly)
     }
 
     /// "0416:5408".
@@ -92,10 +158,9 @@ impl Found {
 /// `\\?\USB#VID_0416&PID_5408#202551DDCA23#{a5dcbf10-…}`.
 pub fn read_path(path: &str) -> Option<Found> {
     let (vendor, product) = crate::hid::ids_in(path)?;
-    let name = KNOWN
+    let kind = *KNOWN
         .iter()
-        .find(|k| (k.0, k.1) == (vendor, product))
-        .map(|k| k.2)?;
+        .find(|k| (k.vendor, k.product) == (vendor, product))?;
     let body = path.strip_prefix(r"\\?\").unwrap_or(path);
     let mut parts = body.split('#');
     let (bus, ids, serial) = (parts.next()?, parts.next()?, parts.next()?);
@@ -108,7 +173,8 @@ pub fn read_path(path: &str) -> Option<Found> {
         serial: serial.to_string(),
         instance: format!("USB\\{ids}\\{serial}").to_uppercase(),
         path: path.to_string(),
-        name,
+        name: kind.name,
+        kind,
     })
 }
 
@@ -214,6 +280,109 @@ pub fn guids_in(text: &str) -> Vec<GUID> {
         .collect()
 }
 
+/// The instance id of the device an interface belongs to.
+fn instance_of(path: &str) -> Option<String> {
+    let w = crate::wide(path);
+    let mut buf = [0u16; 512];
+    let mut len = size_of_val(&buf) as u32;
+    let mut kind = DEVPROPTYPE::default();
+    // SAFETY: NUL-terminated path; the buffer holds `len` bytes.
+    let r = unsafe {
+        CM_Get_Device_Interface_PropertyW(
+            PCWSTR(w.as_ptr()),
+            &DEVPKEY_Device_InstanceId,
+            &mut kind,
+            Some(buf.as_mut_ptr().cast()),
+            &mut len,
+            0,
+        )
+    };
+    if r != CR_SUCCESS {
+        return None;
+    }
+    let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
+/// Whether a device is `instance` or lies below it, a few levels down (a composite device's
+/// interface, then its HID collection).
+fn below(id: &str, instance: &str) -> bool {
+    let Ok(mut node) = crate::devices::locate(id, CM_LOCATE_DEVNODE_NORMAL) else {
+        return false;
+    };
+    for _ in 0..3 {
+        let mut up = 0u32;
+        // SAFETY: a plain call with a local out-pointer.
+        if unsafe { CM_Get_Parent(&mut up, node, 0) } != CR_SUCCESS {
+            return false;
+        }
+        node = up;
+        let id = crate::devices::node_property(node, &DEVPKEY_Device_InstanceId)
+            .and_then(|b| crate::devices::strings(&b).into_iter().next());
+        if id.is_some_and(|id| id.eq_ignore_ascii_case(instance)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The HID collection of a screen that is found: of its ids, below its USB device. Nothing is
+/// opened.
+pub fn hid_path(found: &Found) -> Option<String> {
+    // SAFETY: no arguments.
+    let class = unsafe { HidD_GetHidGuid() };
+    crate::hid::interfaces(&class)
+        .into_iter()
+        .filter(|p| crate::hid::ids_in(p) == Some((found.vendor, found.product)))
+        .find(|p| instance_of(p).is_some_and(|id| below(&id, &found.instance)))
+}
+
+/// A screen that is open, by its protocol's way.
+pub enum Opened {
+    Usb(Screen),
+    Hid(HidScreen),
+}
+
+impl Opened {
+    /// Opens a screen CrowShell speaks to. Never in a test of this crate.
+    pub fn open(found: &Found) -> crate::Result<Self> {
+        match found.wire() {
+            Some(Wire::Hid) => {
+                if cfg!(test) {
+                    return Err(refused("this USB device is not opened"));
+                }
+                let path =
+                    hid_path(found).ok_or_else(|| refused("its HID collection is not there"))?;
+                HidScreen::open(&path).map(Opened::Hid)
+            }
+            _ => Screen::open(found).map(Opened::Usb),
+        }
+    }
+}
+
+impl Link for Opened {
+    fn put(&mut self, what: Checked<'_>) -> crate::Result<()> {
+        match self {
+            Opened::Usb(s) => s.put(what),
+            Opened::Hid(s) => s.put(what),
+        }
+    }
+
+    fn get(&mut self, into: &mut [u8], ms: u32) -> crate::Result<usize> {
+        match self {
+            Opened::Usb(s) => s.get(into, ms),
+            Opened::Hid(s) => s.get(into, ms),
+        }
+    }
+
+    fn exchange(&mut self, what: Checked<'_>, into: &mut [u8], ms: u32) -> crate::Result<usize> {
+        match self {
+            Opened::Usb(s) => s.exchange(what, into, ms),
+            Opened::Hid(s) => s.exchange(what, into, ms),
+        }
+    }
+}
+
 /// An error that says why a screen is not opened.
 pub fn refused(why: &str) -> crate::Error {
     crate::Error::new(windows::Win32::Foundation::E_ACCESSDENIED, why)
@@ -221,22 +390,34 @@ pub fn refused(why: &str) -> crate::Error {
 
 /// The screen's two bulk pipes (of interface 0 in configuration 1, which WinUSB chose).
 pub struct Screen {
+    wire: Wire,
     file: HANDLE,
     usb: WINUSB_INTERFACE_HANDLE,
     out: u8,
     into: u8,
     /// The timeouts the pipes have now, in milliseconds: out and in.
     waits: (u32, u32),
+    /// Writes that fill their last packet end with an empty one (87AD:70DB's pictures).
+    terminated: bool,
 }
 
-/// How long a write of the handshake, and of a picture, may take (InfoPanel's).
+/// How long a write of the handshake, and of a picture, may take (InfoPanel's), the latter
+/// longer for a large one (thermalright-trcc-linux: a quarter of a millisecond a byte on top).
 const HELLO_WRITE_MS: u32 = 5000;
 const WRITE_MS: u32 = 1000;
+
+fn write_ms(len: usize) -> u32 {
+    WRITE_MS.max((len / 4 + 100).min(30_000) as u32)
+}
 
 impl Screen {
     /// Opens a screen CrowShell speaks to. Never in a test of this crate.
     pub fn open(found: &Found) -> crate::Result<Self> {
-        if cfg!(test) || !found.supported() {
+        let wire = match found.wire() {
+            Some(w @ (Wire::Ly | Wire::Ly1 | Wire::Ali | Wire::Bulk)) => w,
+            _ => return Err(refused("this USB device is not opened")),
+        };
+        if cfg!(test) {
             return Err(refused("this USB device is not opened"));
         }
         // The interface WinUSB was given, else the device's own (which WinUSB answers on too
@@ -247,7 +428,7 @@ impl Screen {
             .chain([found.path.clone()]);
         let mut last = crate::Error::empty();
         for p in paths {
-            match Self::open_path(&p) {
+            match Self::open_path(&p, wire) {
                 Ok(s) => return Ok(s),
                 Err(e) => last = e,
             }
@@ -255,7 +436,7 @@ impl Screen {
         Err(last)
     }
 
-    fn open_path(path: &str) -> crate::Result<Self> {
+    fn open_path(path: &str, wire: Wire) -> crate::Result<Self> {
         let w = crate::wide(path);
         // SAFETY: a NUL-terminated path; the handle is ours (closed by drop).
         let file = unsafe {
@@ -270,11 +451,13 @@ impl Screen {
             )
         }?;
         let mut s = Self {
+            wire,
             file,
             usb: WINUSB_INTERFACE_HANDLE::default(),
             out: 0,
             into: 0,
             waits: (0, 0),
+            terminated: false,
         };
         // SAFETY: a live file handle and a local out-pointer; freed by drop.
         unsafe { WinUsb_Initialize(file, &mut s.usb) }?;
@@ -315,12 +498,20 @@ impl Screen {
     }
 
     fn write(&mut self, what: Checked<'_>) -> crate::Result<()> {
+        if what.wire() != self.wire {
+            return Err(refused("a packet of another protocol"));
+        }
         let b = what.bytes();
-        let ms = if b[0] == 0x02 {
+        let ms = if what.is_hello() {
             HELLO_WRITE_MS
         } else {
-            WRITE_MS
+            write_ms(b.len())
         };
+        // USBLCDNEW and InfoPanel end a picture of 87AD:70DB that fills its last packet with
+        // an empty one; the handshake goes without.
+        if self.wire == Wire::Bulk && !what.is_hello() && !self.terminated {
+            self.terminate()?;
+        }
         self.wait(Some(ms), None)?;
         let mut sent = 0u32;
         // SAFETY: a live interface handle; the buffer and count outlive the call, which
@@ -330,6 +521,23 @@ impl Screen {
             let why = format!("{sent} of {} bytes were taken", b.len());
             return Err(crate::Error::new(windows::Win32::Foundation::E_FAIL, why));
         }
+        Ok(())
+    }
+
+    /// `SHORT_PACKET_TERMINATE` on the out pipe: a UCHAR, TRUE.
+    fn terminate(&mut self) -> crate::Result<()> {
+        let on = 1u8;
+        // SAFETY: a live interface handle; the value is a UCHAR that outlives the call.
+        unsafe {
+            WinUsb_SetPipePolicy(
+                self.usb,
+                self.out,
+                SHORT_PACKET_TERMINATE,
+                size_of::<u8>() as u32,
+                (&raw const on).cast(),
+            )
+        }?;
+        self.terminated = true;
         Ok(())
     }
 
@@ -349,6 +557,11 @@ impl Screen {
     /// The pipes: out and in.
     pub fn pipes(&self) -> (u8, u8) {
         (self.out, self.into)
+    }
+
+    /// The protocol it was opened for.
+    pub fn wire(&self) -> Wire {
+        self.wire
     }
 }
 
@@ -429,8 +642,11 @@ mod tests {
         assert_eq!(f.instance, r"USB\VID_0416&PID_5408\202551DDCA23");
         assert!(f.supported());
         assert_eq!(f.ids(), "0416:5408");
-        let other = read_path(&p.replace("5408", "5302")).unwrap();
-        assert!(!other.supported());
+        assert!(!f.untested());
+        let one = read_path(&p.replace("5408", "5409")).unwrap();
+        assert_eq!((one.wire(), one.untested()), (Some(Wire::Ly1), true));
+        let scsi = read_path(&p.replace("VID_0416&PID_5408", "VID_0402&PID_3922")).unwrap();
+        assert!(!scsi.supported() && !scsi.kind.why.is_empty());
         // Not one of Thermalright's screens, though of the same vendor; and odd paths.
         assert!(read_path(&p.replace("5408", "1234")).is_none());
         assert!(read_path(r"\\?\HID#VID_0416&PID_5408#1#{x}").is_none());
@@ -448,6 +664,10 @@ mod tests {
     fn nothing_is_opened_in_a_test() {
         let p = r"\\?\USB#VID_0416&PID_5408#X#{a5dcbf10-6530-11d2-901f-00c04fb951ed}";
         assert!(Screen::open(&read_path(p).unwrap()).is_err());
+        assert!(Opened::open(&read_path(p).unwrap()).is_err());
+        let hid = read_path(&p.replace("5408", "5302")).unwrap();
+        assert_eq!(hid.wire(), Some(Wire::Hid));
+        assert!(Screen::open(&hid).is_err() && Opened::open(&hid).is_err());
     }
 
     #[test]

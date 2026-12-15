@@ -273,6 +273,15 @@ pub struct Seen {
     pub name: String,
     /// The turn its answer asks for (what "as the screen says" is).
     pub turn: u32,
+    /// Its size as its maker's app draws it, 0 x 0 until it answered; the rows of the shorter
+    /// picture (`height` when there is no such choice); how far its pictures are turned
+    /// before they are sent (`crow_win32::usbscreen::Panel`).
+    pub width: u32,
+    pub height: u32,
+    pub short: u32,
+    pub base: u32,
+    /// No screen of its model was ever tried by CrowShell.
+    pub untested: bool,
     /// How it goes, in words: "Showing 3 gadgets", "In use by another app" ...
     pub status: String,
     /// Whether `status` is bad news.
@@ -312,6 +321,19 @@ impl State {
                 }
                 "status" => s.status = v.into(),
                 "trouble" => s.trouble = v == "true",
+                "size" => {
+                    let size = v.split_once('x').and_then(|(w, h)| {
+                        let n = |t: &str| t.trim().parse::<u32>().ok().filter(|n| *n <= 8192);
+                        Some((n(w)?, n(h)?))
+                    });
+                    (s.width, s.height) = size.unwrap_or((0, 0));
+                }
+                "short" => s.short = v.parse().ok().filter(|n| *n <= 8192).unwrap_or(0),
+                "base" => {
+                    let d = v.parse().ok().filter(|d| [0, 90, 180, 270].contains(d));
+                    s.base = d.unwrap_or(0);
+                }
+                "untested" => s.untested = v == "true",
                 _ => {}
             }
         }
@@ -325,11 +347,17 @@ impl State {
             .map(|s| {
                 let k = &s.serial;
                 format!(
-                    "{k}.name = {}\n{k}.turn = {}\n{k}.status = {}\n{k}.trouble = {}\n",
+                    "{k}.name = {}\n{k}.turn = {}\n{k}.status = {}\n{k}.trouble = {}\n\
+                     {k}.size = {}x{}\n{k}.short = {}\n{k}.base = {}\n{k}.untested = {}\n",
                     one_line(&s.name),
                     s.turn,
                     one_line(&s.status),
-                    s.trouble
+                    s.trouble,
+                    s.width,
+                    s.height,
+                    s.short,
+                    s.base,
+                    s.untested,
                 )
             })
             .collect()
@@ -424,10 +452,19 @@ mod tests {
         s.turn = 180;
         s.status = "In use by another app\r\n(close it)".into();
         s.trouble = true;
+        (s.width, s.height, s.short, s.base, s.untested) = (1280, 480, 480, 90, true);
         let name = s.name.clone();
         let back = State::parse(&st.to_text());
         let b = back.get("202551DDCA23").unwrap();
         assert_eq!((b.turn, b.trouble), (180, true));
+        assert_eq!(
+            (b.width, b.height, b.short, b.base, b.untested),
+            (1280, 480, 480, 90, true)
+        );
+        // Sizes that make no sense are none.
+        let odd = State::parse("X.size = 99999x1\nX.base = 45\nX.short = -1\nY.size = 3\n");
+        let x = odd.get("X").unwrap();
+        assert_eq!((x.width, x.height, x.base, x.short), (0, 0, 0, 0));
         assert_eq!(b.status, "In use by another app  (close it)");
         assert_eq!(b.name, name);
     }
