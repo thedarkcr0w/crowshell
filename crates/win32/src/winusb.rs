@@ -13,6 +13,7 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_readpipe>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_setpipepolicy>
 //! - <https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/winusb-functions-for-pipe-policy-modification>
+//!   (`PIPE_TRANSFER_TIMEOUT`; `SHORT_PACKET_TERMINATE`, for 87AD:70DB's pictures only)
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getoverlappedresult>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_free>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/cfgmgr32/nf-cfgmgr32-cm_get_device_interface_listw>
@@ -34,10 +35,10 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 use windows::Win32::Devices::HumanInterfaceDevice::HidD_GetHidGuid;
 use windows::Win32::Devices::Properties::{DEVPKEY_Device_InstanceId, DEVPROPTYPE};
 use windows::Win32::Devices::Usb::{
-    PIPE_TRANSFER_TIMEOUT, USB_INTERFACE_DESCRIPTOR, UsbdPipeTypeBulk, WINUSB_INTERFACE_HANDLE,
-    WINUSB_PIPE_INFORMATION, WinUsb_Free, WinUsb_GetOverlappedResult, WinUsb_Initialize,
-    WinUsb_QueryInterfaceSettings, WinUsb_QueryPipe, WinUsb_ReadPipe, WinUsb_SetPipePolicy,
-    WinUsb_WritePipe,
+    PIPE_TRANSFER_TIMEOUT, SHORT_PACKET_TERMINATE, USB_INTERFACE_DESCRIPTOR, UsbdPipeTypeBulk,
+    WINUSB_INTERFACE_HANDLE, WINUSB_PIPE_INFORMATION, WinUsb_Free, WinUsb_GetOverlappedResult,
+    WinUsb_Initialize, WinUsb_QueryInterfaceSettings, WinUsb_QueryPipe, WinUsb_ReadPipe,
+    WinUsb_SetPipePolicy, WinUsb_WritePipe,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE,
@@ -104,10 +105,7 @@ pub const KNOWN: [Kind; 7] = [
     ),
     kind(0x0416, 0x5302, "Thermalright screen (HID)", Some(Wire::Hid)),
     kind(0x0416, 0x5406, "Thermalright screen (ALi)", Some(Wire::Ali)),
-    Kind {
-        why: "not spoken yet",
-        ..kind(0x87AD, 0x70DB, "Thermalright screen", None)
-    },
+    kind(0x87AD, 0x70DB, "Thermalright screen", Some(Wire::Bulk)),
     Kind {
         why: SCSI,
         ..kind(0x0402, 0x3922, "Thermalright screen (SCSI)", None)
@@ -399,6 +397,8 @@ pub struct Screen {
     into: u8,
     /// The timeouts the pipes have now, in milliseconds: out and in.
     waits: (u32, u32),
+    /// Writes that fill their last packet end with an empty one (87AD:70DB's pictures).
+    terminated: bool,
 }
 
 /// How long a write of the handshake, and of a picture, may take (InfoPanel's), the latter
@@ -457,6 +457,7 @@ impl Screen {
             out: 0,
             into: 0,
             waits: (0, 0),
+            terminated: false,
         };
         // SAFETY: a live file handle and a local out-pointer; freed by drop.
         unsafe { WinUsb_Initialize(file, &mut s.usb) }?;
@@ -506,6 +507,11 @@ impl Screen {
         } else {
             write_ms(b.len())
         };
+        // USBLCDNEW and InfoPanel end a picture of 87AD:70DB that fills its last packet with
+        // an empty one; the handshake goes without.
+        if self.wire == Wire::Bulk && !what.is_hello() && !self.terminated {
+            self.terminate()?;
+        }
         self.wait(Some(ms), None)?;
         let mut sent = 0u32;
         // SAFETY: a live interface handle; the buffer and count outlive the call, which
@@ -515,6 +521,23 @@ impl Screen {
             let why = format!("{sent} of {} bytes were taken", b.len());
             return Err(crate::Error::new(windows::Win32::Foundation::E_FAIL, why));
         }
+        Ok(())
+    }
+
+    /// `SHORT_PACKET_TERMINATE` on the out pipe: a UCHAR, TRUE.
+    fn terminate(&mut self) -> crate::Result<()> {
+        let on = 1u8;
+        // SAFETY: a live interface handle; the value is a UCHAR that outlives the call.
+        unsafe {
+            WinUsb_SetPipePolicy(
+                self.usb,
+                self.out,
+                SHORT_PACKET_TERMINATE,
+                size_of::<u8>() as u32,
+                (&raw const on).cast(),
+            )
+        }?;
+        self.terminated = true;
         Ok(())
     }
 
