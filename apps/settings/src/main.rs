@@ -175,6 +175,8 @@ mod tools_page;
 mod trouble_page;
 mod typing_page;
 mod update_page;
+mod usbscreen_boot;
+mod usbscreen_editor;
 mod usbscreen_page;
 mod users_page;
 mod vpn_page;

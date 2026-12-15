@@ -24,6 +24,7 @@ mod edited;
 mod ellipsis;
 mod fontfile;
 mod fonts;
+mod frames;
 #[cfg(test)]
 #[path = "../../../build/fuzz.rs"]
 mod fuzz;
@@ -86,6 +87,7 @@ pub use composed::Composed;
 pub use display::{Face, Line, Paint, Paragraph};
 pub use edited::can_write;
 pub use fontfile::{FontFace, FontFile};
+pub use frames::Gif;
 pub use gauge::Arc;
 pub use image::{Image, Pixels};
 pub use layered::{LayeredParts, LayeredSurface, first_drawn};

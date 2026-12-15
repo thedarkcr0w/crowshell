@@ -126,7 +126,7 @@ pub fn fit_within(size: (u32, u32), max: (u32, u32)) -> (u32, u32) {
 }
 
 /// A whole number from the picture's metadata.
-fn number(q: &IWICMetadataQueryReader, name: &str) -> Option<u32> {
+pub(crate) fn number(q: &IWICMetadataQueryReader, name: &str) -> Option<u32> {
     let name = crow_win32::wide(name);
     let mut v = PROPVARIANT::default();
     // SAFETY: NUL-terminated name; `v` outlives the calls and is cleared once.
@@ -287,7 +287,7 @@ impl Renderer {
 }
 
 /// Puts the opaque pixels of a GIF frame on the canvas, or clears the area it covers.
-fn compose(
+pub(crate) fn compose(
     canvas: &mut [u8],
     (w, h): (u32, u32),
     px: &Pixels,
@@ -309,7 +309,7 @@ fn compose(
 
 /// # Safety
 /// `frame` must be a live WIC frame.
-unsafe fn frame_size(frame: &IWICBitmapFrameDecode) -> Result<(u32, u32)> {
+pub(crate) unsafe fn frame_size(frame: &IWICBitmapFrameDecode) -> Result<(u32, u32)> {
     let (mut w, mut h) = (0, 0);
     // SAFETY: per the contract; out-pointers outlive the call.
     unsafe { frame.GetSize(&mut w, &mut h)? };
@@ -318,7 +318,7 @@ unsafe fn frame_size(frame: &IWICBitmapFrameDecode) -> Result<(u32, u32)> {
 
 /// # Safety
 /// `src` must be a live WIC source of `w` x `h` pixels.
-unsafe fn read_pixels(
+pub(crate) unsafe fn read_pixels(
     wic: &IWICImagingFactory,
     src: &IWICBitmapSource,
     w: u32,

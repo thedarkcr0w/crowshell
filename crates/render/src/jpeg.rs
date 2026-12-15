@@ -8,16 +8,17 @@
 
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::Graphics::Imaging::{
-    GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppPBGRA,
-    IWICBitmapFrameEncode, IWICBitmapSource, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache,
-    WICBitmapPaletteTypeMedianCut, WICJpegYCrCbSubsampling420,
+    GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGR,
+    GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameEncode, IWICBitmapSource,
+    WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapPaletteTypeMedianCut,
+    WICJpegYCrCbSubsampling420,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     CreateStreamOnHGlobal, IPropertyBag2, PROPBAG2,
 };
 use windows::Win32::System::Com::{STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
 use windows::Win32::System::Variant::VARIANT;
-use windows::core::{Interface, PWSTR};
+use windows::core::{GUID, Interface, PWSTR};
 
 use crate::{Pixels, Renderer, Result};
 
@@ -38,19 +39,59 @@ fn on_black(data: &[u8]) -> Vec<u8> {
 impl Renderer {
     /// `p` as a baseline JPEG with 4:2:0 colors, at `quality` (0 to 1), over black.
     pub fn jpeg(&self, p: &Pixels, quality: f32) -> Result<Vec<u8>> {
-        let wic = self.wic()?;
         let data = on_black(&p.data);
+        self.encode_jpeg(
+            &data,
+            p.width,
+            p.height,
+            &GUID_WICPixelFormat32bppPBGRA,
+            quality,
+        )
+    }
+
+    /// As [`Renderer::jpeg_within`], of BGRA pixels that are opaque (their alpha is not
+    /// looked at), `width` x `height`, read where they are: nothing is copied first.
+    pub fn jpeg_opaque_within(
+        &self,
+        data: &[u8],
+        (width, height): (u32, u32),
+        quality: u32,
+        cap: usize,
+    ) -> Result<(Vec<u8>, u32)> {
+        if data.len() < width as usize * height as usize * 4 {
+            return Err(crow_win32::Error::empty());
+        }
+        let mut q = quality.clamp(1, 100);
+        loop {
+            let j = self.encode_jpeg(
+                data,
+                width,
+                height,
+                &GUID_WICPixelFormat32bppBGR,
+                q as f32 / 100.0,
+            )?;
+            if j.len() <= cap || q < LOWEST + STEP {
+                return Ok((j, q));
+            }
+            q -= STEP;
+        }
+    }
+
+    fn encode_jpeg(
+        &self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        source: &GUID,
+        quality: f32,
+    ) -> Result<Vec<u8>> {
+        let wic = self.wic()?;
         let mut format = GUID_WICPixelFormat24bppBGR;
-        // SAFETY: the source buffer is as `Pixels` says; names and values outlive their calls;
+        // SAFETY: the source buffer has `height` rows of `width * 4` bytes (the binding passes
+        // its length, which WIC checks against the stride); names and values outlive their calls;
         // the stream is our own in memory, and `stat` and `out` outlive the calls that fill them.
         unsafe {
-            let src = wic.CreateBitmapFromMemory(
-                p.width,
-                p.height,
-                &GUID_WICPixelFormat32bppPBGRA,
-                p.width * 4,
-                &data,
-            )?;
+            let src = wic.CreateBitmapFromMemory(width, height, source, width * 4, data)?;
             let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
             let encoder = wic.CreateEncoder(&GUID_ContainerFormatJpeg, core::ptr::null())?;
             encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
@@ -73,7 +114,7 @@ impl Renderer {
                 VARIANT::from(WICJpegYCrCbSubsampling420.0 as u8),
             )?;
             frame.Initialize(&options)?;
-            frame.SetSize(p.width, p.height)?;
+            frame.SetSize(width, height)?;
             frame.SetPixelFormat(&mut format)?;
             let c = wic.CreateFormatConverter()?;
             c.Initialize(
@@ -192,5 +233,29 @@ mod tests {
         assert_eq!((q, j.len()), (LOWEST, worst));
         // Below the lowest it is not lowered.
         assert_eq!(r.jpeg_within(&p, 30, 1).unwrap().1, 30);
+    }
+
+    #[test]
+    fn opaque_pixels_without_a_copy() {
+        let _com = crow_win32::com::init_mta();
+        let r = Renderer::new().unwrap();
+        let p = picture(320, 120, true);
+        let (j, q) = r
+            .jpeg_opaque_within(&p.data, (320, 120), 90, 1_000_000)
+            .unwrap();
+        assert_eq!(q, 90);
+        let (marker, w, h, sampling) = frame_of(&j);
+        assert_eq!((marker, w, h), (0xC0, 320, 120));
+        assert_eq!(sampling, [0x22, 0x11, 0x11]);
+        // Too few pixels for the size is refused, not read past.
+        assert!(
+            r.jpeg_opaque_within(&p.data, (320, 121), 90, 1_000_000)
+                .is_err()
+        );
+        // A cap lowers the quality.
+        let (small, q) = r
+            .jpeg_opaque_within(&p.data, (320, 120), 100, 2000)
+            .unwrap();
+        assert!(q < 100 && small.len() < j.len() * 2);
     }
 }

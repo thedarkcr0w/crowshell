@@ -273,6 +273,52 @@ pub fn read(path: &Path) -> crate::Result<Security> {
     Ok(out)
 }
 
+/// Gives a folder (and what is and will be in it) these rules alone, none from the folder above:
+/// the system and administrators all, every user reading only. For what a program the system
+/// runs reads, which no user may change. Needs an administrator.
+/// <https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptor-string-format>
+pub fn admins_only(path: &Path) -> crate::Result<()> {
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{
+        GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    let sddl = crate::wide("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)");
+    let w = crate::wide(&path.to_string_lossy());
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: NUL-terminated strings; the descriptor is ours, its list read from it while it
+    // lives, and it is freed once.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )?;
+        let (mut present, mut defaulted) = (Default::default(), Default::default());
+        let mut dacl: *mut ACL = core::ptr::null_mut();
+        let got = GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted);
+        let r = match got {
+            Ok(()) => SetNamedSecurityInfoW(
+                PCWSTR(w.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(dacl),
+                None,
+            ),
+            Err(e) => {
+                LocalFree(Some(HLOCAL(sd.0)));
+                return Err(e);
+            }
+        };
+        LocalFree(Some(HLOCAL(sd.0)));
+        r.ok()
+    }
+}
+
 /// Gives an account a rule of its own for `path`, in place of the one it has.
 pub fn set(path: &Path, who: &Account, access: Access) -> crate::Result<()> {
     let d = descriptor(path)?;

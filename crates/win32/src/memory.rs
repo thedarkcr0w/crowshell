@@ -16,6 +16,38 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::WindowsProgramming::QueryProcessCycleTime;
 
+/// Has every heap of this process give back to Windows what is free in it (memory that was
+/// used for a moment stays committed otherwise): after something large was drawn or read once.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsetinformation>
+/// (`HeapOptimizeResources`, Windows 8.1 and later)
+pub fn give_back() {
+    use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
+    /// `HEAP_OPTIMIZE_RESOURCES_INFORMATION`, version 1 (`HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION`).
+    #[repr(C)]
+    struct Optimize {
+        version: u32,
+        flags: u32,
+    }
+    let how = Optimize {
+        version: 1,
+        flags: 0,
+    };
+    let mut heaps = [HANDLE::default(); 64];
+    // SAFETY: the array is ours and its length is passed; each handle is one of this process's
+    // heaps; the structure outlives the call that reads it, and its size is passed.
+    unsafe {
+        let n = (GetProcessHeaps(&mut heaps) as usize).min(heaps.len());
+        for h in &heaps[..n] {
+            let _ = HeapSetInformation(
+                Some(*h),
+                HeapOptimizeResources,
+                Some((&raw const how).cast()),
+                size_of::<Optimize>(),
+            );
+        }
+    }
+}
+
 /// Processor cycles this process has used: for little, more telling than its times.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryprocesscycletime>
 pub fn cycles() -> u64 {

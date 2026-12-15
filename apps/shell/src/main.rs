@@ -1068,6 +1068,7 @@ impl App {
                 win.kill_timer(TIMER_LATER);
                 crow_win32::signal::Signal::raise_named(SHOWN);
                 if self.measure.is_none() {
+                    start_usb_screens();
                     self.start_acting(win);
                 }
             }
@@ -1125,14 +1126,6 @@ impl App {
             && let Err(e) = crow_lighting::worker::start(&exe)
         {
             eprintln!("lighting not started: {e}");
-        }
-        // Gadgets on USB screens (Thermalright's bar), when one is on in Settings: a process
-        // of its own, which speaks to the screen; none of that is in the dock.
-        if crow_config::usbscreen::wanted()
-            && let Some(exe) = companion_path("crowshell-gadgets.exe")
-            && let Err(e) = crow_win32::shell::run(&exe, "--usb-screen")
-        {
-            eprintln!("USB screens not started: {e}");
         }
         // The fans, as well: when one is to be kept at a speed or a curve, or one was left at
         // a speed by a process that died.
@@ -6799,6 +6792,18 @@ fn start_fans(needed: fn() -> bool) {
 fn hide_windows_apps(s: &Settings) {
     let alone = s.without_explorer || crow_win32::signin::is_shell();
     launcher::hide_windows(alone && !s.windows_apps);
+}
+
+/// Gadgets on USB screens (Thermalright's bar), when one is on in Settings: a process of its
+/// own, which speaks to the screen; none of that is in the dock. First of all that is started
+/// once the dock is seen, so that the screen shows them at once after the sign-in.
+fn start_usb_screens() {
+    if crow_config::usbscreen::wanted()
+        && let Some(exe) = companion_path("crowshell-gadgets.exe")
+        && let Err(e) = crow_win32::shell::run(&exe, "--usb-screen")
+    {
+        eprintln!("USB screens not started: {e}");
+    }
 }
 
 /// A CrowShell app next to the dock's executable, when it is there.

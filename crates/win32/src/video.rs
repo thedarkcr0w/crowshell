@@ -82,7 +82,7 @@ pub struct Video {
 }
 
 /// The graphics card's decoders; none: the processor decodes.
-fn decoders() -> crate::Result<IMFDXGIDeviceManager> {
+pub(crate) fn decoders() -> crate::Result<IMFDXGIDeviceManager> {
     let mut d3d: Option<ID3D11Device> = None;
     // SAFETY: no adapter and no software module; out-pointers are locals; the device may be
     // used by several threads, as Media Foundation asks.

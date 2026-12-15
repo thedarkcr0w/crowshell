@@ -49,6 +49,41 @@ impl Signal {
         unsafe { CreateEventW(None, false, false, PCWSTR(w.as_ptr())) }.map(Self)
     }
 
+    /// The event called `name` (made if there is none yet) that every signed-in user may raise
+    /// and wait for, also from another session when it is `Global\...`: what a program the
+    /// system runs and a user's program agree on.
+    /// <https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptor-string-format>
+    /// <https://learn.microsoft.com/en-us/windows/win32/sync/synchronization-object-security-and-access-rights>
+    pub fn named_for_users(name: &str) -> crate::Result<Self> {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+        // The system and administrators all; users SYNCHRONIZE and EVENT_MODIFY_STATE.
+        let sddl = crate::wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;AU)");
+        let w = crate::wide(name);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: NUL-terminated strings; the descriptor outlives the call that reads it and is
+        // freed once; auto-reset, not raised; the handle is ours.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )?;
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                ..Default::default()
+            };
+            let made = CreateEventW(Some(&sa), false, false, PCWSTR(w.as_ptr()));
+            LocalFree(Some(HLOCAL(sd.0)));
+            made.map(Self)
+        }
+    }
+
     /// An event of this process's own.
     pub fn new() -> crate::Result<Self> {
         // SAFETY: no name; auto-reset, not raised; the handle is ours.
