@@ -8,18 +8,20 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpquerydataavailable>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpreaddata>
 //! - <https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpqueryheaders>
+//!   (`WINHTTP_QUERY_CUSTOM`: a header by its name)
 
 use std::time::Duration;
 
 use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_INVALID_PARAMETER};
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
-    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_QUERY_STATUS_CODE,
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetTimeouts,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_QUERY_CUSTOM,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetTimeouts,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::PCWSTR;
 
 /// The parts of an address.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +80,12 @@ pub struct Head {
     pub length: Option<u64>,
     /// "bytes 100-199/200".
     pub range: Option<String>,
+    /// How many questions the server still takes (`X-RateLimit-Remaining`, as GitHub says).
+    pub limit_left: Option<u64>,
+    /// When it takes more again, seconds since 1970 (`X-RateLimit-Reset`).
+    pub limit_reset: Option<u64>,
+    /// Seconds to wait before asking again (`Retry-After`, when it is a number).
+    pub retry_after: Option<u64>,
 }
 
 /// A question to a server.
@@ -110,17 +118,19 @@ impl Drop for Handle {
     }
 }
 
-/// The text of a header.
-fn header(request: &Handle, which: u32) -> Option<String> {
+/// The text of a header; `name` for [`WINHTTP_QUERY_CUSTOM`].
+fn header(request: &Handle, which: u32, name: Option<&str>) -> Option<String> {
     let mut buf = [0u16; 128];
     let mut len = size_of_val(&buf) as u32;
-    // SAFETY: a request that was answered; `buf` holds `len` bytes; no header name or index
-    // is needed for these.
+    let name = name.map(crate::wide);
+    let name = name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr()));
+    // SAFETY: a request that was answered; `buf` holds `len` bytes; the name, when there is
+    // one, is NUL-terminated and outlives the call; no index is needed.
     unsafe {
         WinHttpQueryHeaders(
             request.0,
             which,
-            PCWSTR::null(),
+            name,
             Some(buf.as_mut_ptr().cast()),
             &mut len,
             core::ptr::null_mut(),
@@ -133,15 +143,26 @@ fn header(request: &Handle, which: u32) -> Option<String> {
 
 /// Asks; `on` hears what the server begins its answer with (and no data yet), and then the
 /// data as it comes. It says `false` to stop, which fails with [`stopped`].
-pub fn request(r: &Request<'_>, mut on: impl FnMut(&Head, &[u8]) -> bool) -> crate::Result<()> {
+pub fn request(r: &Request<'_>, on: impl FnMut(&Head, &[u8]) -> bool) -> crate::Result<()> {
+    request_as("CrowShell", r, on)
+}
+
+/// [`request`], with `agent` as the `User-Agent` (a program's name, never anything of the
+/// user's).
+pub fn request_as(
+    agent: &str,
+    r: &Request<'_>,
+    mut on: impl FnMut(&Head, &[u8]) -> bool,
+) -> crate::Result<()> {
     if !r.url.https && !r.url.is_this_pc() {
         return Err(ERROR_INVALID_PARAMETER.to_hresult().into());
     }
     let ms = i32::try_from(r.patience.as_millis()).unwrap_or(i32::MAX);
-    // SAFETY: plain creation; the handle is checked and owned.
+    let agent = crate::wide(agent);
+    // SAFETY: plain creation with a NUL-terminated name; the handle is checked and owned.
     let session = Handle::new(unsafe {
         WinHttpOpen(
-            w!("CrowShell"),
+            PCWSTR(agent.as_ptr()),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
@@ -181,11 +202,16 @@ pub fn request(r: &Request<'_>, mut on: impl FnMut(&Head, &[u8]) -> bool) -> cra
         WinHttpSendRequest(request.0, h, body, n, n, 0)?;
         WinHttpReceiveResponse(request.0, core::ptr::null_mut())?;
     }
-    let number = |which| header(&request, which).and_then(|t| t.trim().parse::<u64>().ok());
+    let number =
+        |which, name| header(&request, which, name).and_then(|t| t.trim().parse::<u64>().ok());
+    let named = |name| number(WINHTTP_QUERY_CUSTOM, Some(name));
     let answer = Head {
-        status: number(WINHTTP_QUERY_STATUS_CODE).unwrap_or(0) as u16,
-        length: number(WINHTTP_QUERY_CONTENT_LENGTH),
-        range: header(&request, WINHTTP_QUERY_CONTENT_RANGE),
+        status: number(WINHTTP_QUERY_STATUS_CODE, None).unwrap_or(0) as u16,
+        length: number(WINHTTP_QUERY_CONTENT_LENGTH, None),
+        range: header(&request, WINHTTP_QUERY_CONTENT_RANGE, None),
+        limit_left: named("X-RateLimit-Remaining"),
+        limit_reset: named("X-RateLimit-Reset"),
+        retry_after: named("Retry-After"),
     };
     let halt = || Err(ERROR_CANCELLED.to_hresult().into());
     if !on(&answer, &[]) {
@@ -274,5 +300,53 @@ mod tests {
             patience: Duration::from_secs(1),
         };
         assert!(request(&r, |_, _| true).is_err());
+    }
+
+    /// A made-up server on this PC that says GitHub's limit is reached.
+    #[test]
+    fn hears_the_limits_and_says_who_asks() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/x", l.local_addr().unwrap().port());
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && s.read(&mut b).unwrap_or(0) == 1 {
+                head.push(b[0]);
+            }
+            let _ = s.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\n\
+                  X-RateLimit-Reset: 1765800000\r\nRetry-After: 60\r\n\
+                  Content-Length: 2\r\nConnection: close\r\n\r\n{}",
+            );
+            String::from_utf8_lossy(&head).into_owned()
+        });
+        let url = Url::parse(&url).unwrap();
+        let r = Request {
+            method: "GET",
+            url: &url,
+            headers: &["Accept: application/json".into()],
+            body: &[],
+            patience: Duration::from_secs(5),
+        };
+        let (mut head, mut body) = (Head::default(), Vec::new());
+        request_as("CrowShell-Updater", &r, |h, data| {
+            head = h.clone();
+            body.extend_from_slice(data);
+            true
+        })
+        .unwrap();
+        assert_eq!(head.status, 403);
+        assert_eq!(head.limit_left, Some(0));
+        assert_eq!(head.limit_reset, Some(1_765_800_000));
+        assert_eq!(head.retry_after, Some(60));
+        assert_eq!(body, b"{}");
+        let asked = server.join().unwrap();
+        assert!(
+            asked.contains("User-Agent: CrowShell-Updater\r\n"),
+            "{asked}"
+        );
+        assert!(asked.contains("Accept: application/json"), "{asked}");
     }
 }
