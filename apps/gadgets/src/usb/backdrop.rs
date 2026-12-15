@@ -282,11 +282,6 @@ fn publish(s: &Shared, work: &mut Frame, tell: &impl Fn(&Shared)) {
     tell(s);
 }
 
-/// Whether to decode with the graphics card where Windows can without a device of ours.
-fn hardware() -> bool {
-    std::env::var_os("CROWSHELL_USBSCREEN_SOFTWARE").is_none()
-}
-
 fn film(
     b: &Backdrop,
     size: (u32, u32),
@@ -295,12 +290,13 @@ fn film(
     tell: impl Fn(&Shared),
 ) -> crow_win32::Result<()> {
     let mut placed = None::<Fitted>;
-    let mut stills = Stills::open(Path::new(&b.file), hardware(), |src| {
+    let mut stills = Stills::open(Path::new(&b.file), b.gpu, |src| {
         let f = fit(src, size, b.fit);
         placed = Some(f);
         Wanted {
             scaled: f.scaled,
             crop: f.crop,
+            fps: b.fps,
         }
     })?;
     let at = placed.map_or((0, 0), |f| f.at);

@@ -10,15 +10,21 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/mfreadwrite/nf-mfreadwrite-imfsourcereaderex-gettransformforstream>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/mfidl/nf-mfidl-imfvideoprocessorcontrol-setsourcerectangle>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/mfobjects/nf-mfobjects-imf2dbuffer-lock2d>
+//! - <https://learn.microsoft.com/en-us/windows/win32/directshow/avdecnumworkerthreads-property>
+//!   (one thread of the decoder's: by itself it takes one a core, and memory for each)
+//! - <https://learn.microsoft.com/en-us/windows/win32/medfound/mf-low-latency>
+//! - <https://learn.microsoft.com/en-us/windows/win32/medfound/mf-source-reader-d3d-manager>
+//!   (the graphics card decodes; its pictures are copied into memory as they are read)
 
 use std::path::Path;
 
 use windows::Win32::Foundation::{E_FAIL, RECT};
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFAttributes, IMFMediaType, IMFSample, IMFSourceReader, IMFSourceReaderEx,
-    IMFTransform, IMFVideoProcessorControl, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
+    CODECAPI_AVDecNumWorkerThreads, ICodecAPI, IMF2DBuffer, IMFAttributes, IMFMediaType, IMFSample,
+    IMFSourceReader, IMFSourceReaderEx, IMFTransform, IMFVideoProcessorControl, MF_LOW_LATENCY,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
+    MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
     MF_SOURCE_READERF_ERROR, MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL,
@@ -41,6 +47,9 @@ const MOST_PIXELS: u64 = 4096 * 4096;
 pub struct Wanted {
     pub scaled: (u32, u32),
     pub crop: (u32, u32, u32, u32),
+    /// Pictures a second, at most (the video processor leaves out the others before it
+    /// works on them); 0: as many as the film has.
+    pub fps: u32,
 }
 
 /// An open film. Stays on the thread it was opened on, which needs a COM apartment.
@@ -65,8 +74,8 @@ fn both(a: u32, b: u32) -> u64 {
 
 impl Stills {
     /// Opens a film; `plan` says, of the size of its pictures, what is wanted of them.
-    /// `hardware`: Windows may decode with the graphics card where it can without a device
-    /// of ours.
+    /// `hardware`: the graphics card decodes where it can (a Direct3D device of its own is
+    /// made for it: its driver is loaded into the process).
     pub fn open(
         path: &Path,
         hardware: bool,
@@ -78,11 +87,17 @@ impl Stills {
         // interfaces are released on drop; the property is cleared once.
         unsafe {
             let mut attrs: Option<IMFAttributes> = None;
-            MFCreateAttributes(&mut attrs, 2)?;
+            MFCreateAttributes(&mut attrs, 3)?;
             let attrs = attrs.ok_or_else(crate::Error::empty)?;
             attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
-            if hardware {
+            // No pictures decoded ahead: each is shown as it comes.
+            attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
+            if hardware && let Ok(m) = crate::video::decoders() {
                 attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+                attrs.SetUnknown(
+                    &MF_SOURCE_READER_D3D_MANAGER,
+                    &m.cast::<windows::core::IUnknown>()?,
+                )?;
             }
             let reader = MFCreateSourceReaderFromURL(PCWSTR(w.as_ptr()), &attrs)?;
             let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
@@ -94,6 +109,7 @@ impl Stills {
                 return Err(E_FAIL.into());
             }
             let want = plan(source);
+            let fps = want.fps;
             let (sw, sh) = (want.scaled.0.max(1), want.scaled.1.max(1));
             let (cx, cy, cw, ch) = want.crop;
             let (cw, ch) = (cw.clamp(1, sw), ch.clamp(1, sh));
@@ -110,7 +126,7 @@ impl Stills {
             // Only the part that is seen, at its size, when the video processor lets it be
             // asked for; else the whole picture, cut here.
             let cropped = !whole && {
-                stills.output((cw, ch)).is_ok() && {
+                stills.output((cw, ch), fps).is_ok() && {
                     let to = |v: u32, of: u32, src: u32| {
                         (f64::from(v) * f64::from(src) / f64::from(of)).round() as i32
                     };
@@ -129,11 +145,12 @@ impl Stills {
                 if u64::from(sw) * u64::from(sh) > MOST_PIXELS {
                     return Err(E_FAIL.into());
                 }
-                stills.output((sw, sh))?;
+                stills.output((sw, sh), fps)?;
                 if !whole {
                     stills.cut = Some(((sw, sh), (cx, cy)));
                 }
             }
+            stills.one_thread();
             stills.seconds = stills
                 .reader
                 .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
@@ -148,15 +165,42 @@ impl Stills {
         }
     }
 
-    /// Asks for BGRA pictures of `size`.
-    fn output(&self, size: (u32, u32)) -> crate::Result<()> {
+    /// Asks for BGRA pictures of `size`, `fps` a second at most where that can be asked for.
+    fn output(&self, size: (u32, u32), fps: u32) -> crate::Result<()> {
         // SAFETY: a media type of our own, handed over for the call.
         unsafe {
             let want: IMFMediaType = MFCreateMediaType()?;
             want.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             want.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
             want.SetUINT64(&MF_MT_FRAME_SIZE, both(size.0, size.1))?;
+            if fps > 0 {
+                want.SetUINT64(&MF_MT_FRAME_RATE, both(fps, 1))?;
+                if self.reader.SetCurrentMediaType(VIDEO, None, &want).is_ok() {
+                    return Ok(());
+                }
+                want.DeleteItem(&MF_MT_FRAME_RATE)?;
+            }
             self.reader.SetCurrentMediaType(VIDEO, None, &want)
+        }
+    }
+
+    /// Has the decoder work on one thread, not one a core (each with pictures of its own).
+    fn one_thread(&self) {
+        let Ok(ex) = self.reader.cast::<IMFSourceReaderEx>() else {
+            return;
+        };
+        let one = windows::Win32::System::Variant::VARIANT::from(1u32);
+        for i in 0..8 {
+            let mut t: Option<IMFTransform> = None;
+            // SAFETY: the out-pointer is a local; the value outlives the call that reads it.
+            unsafe {
+                if ex.GetTransformForStream(VIDEO, i, None, &mut t).is_err() {
+                    return;
+                }
+                if let Some(c) = t.and_then(|t| t.cast::<ICodecAPI>().ok()) {
+                    let _ = c.SetValue(&CODECAPI_AVDecNumWorkerThreads, &one);
+                }
+            }
         }
     }
 
@@ -399,6 +443,7 @@ mod tests {
             Wanted {
                 scaled: (80, 48),
                 crop: (0, 0, 80, 48),
+                fps: 0,
             }
         })
         .unwrap();
@@ -436,6 +481,7 @@ mod tests {
         let mut s = Stills::open(&path, false, |_| Wanted {
             scaled: (320, 192),
             crop: (180, 60, 120, 100),
+            fps: 0,
         })
         .unwrap();
         assert_eq!(s.size, (120, 100));
@@ -452,14 +498,15 @@ mod tests {
         assert!(
             Stills::open(&dir.join("none.mp4"), false, |_| Wanted {
                 scaled: (1, 1),
-                crop: (0, 0, 1, 1)
+                crop: (0, 0, 1, 1),
+                fps: 0,
             })
             .is_err()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A 1080p film of ten seconds that moves, for measuring what showing one costs:
+    /// A film of ten seconds that moves (1080p), for measuring what showing one costs:
     /// `CROWSHELL_STILLS_FILM=<file.mp4> cargo test -p crow-win32 a_film_to_measure_with --
     /// --ignored`.
     #[test]
@@ -469,7 +516,14 @@ mod tests {
             return;
         };
         let _com = crate::com::init_mta();
-        let (w, h) = (1920u32, 1080u32);
+        // `CROWSHELL_STILLS_SIZE=1920x462`: of another size.
+        let (w, h) = std::env::var("CROWSHELL_STILLS_SIZE")
+            .ok()
+            .and_then(|v| {
+                let (w, h) = v.split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?))
+            })
+            .unwrap_or((1920u32, 1080u32));
         // A wide band of colors that slides along, and a bright bar that goes down.
         let band: Vec<u8> = (0..w * 2)
             .flat_map(|x| {

@@ -301,6 +301,9 @@ pub struct Backdrop {
     pub fps: u32,
     /// A film or GIF begins again at its end; else it stays on its last picture.
     pub looped: bool,
+    /// The graphics card decodes films (a quarter to a half of the processor time, some 60
+    /// MB more memory for its driver); else the processor does.
+    pub gpu: bool,
 }
 
 impl Default for Backdrop {
@@ -312,6 +315,7 @@ impl Default for Backdrop {
             dim: 0,
             fps: 15,
             looped: true,
+            gpu: true,
         }
     }
 }
@@ -557,6 +561,7 @@ impl Screen {
             "dim" => self.backdrop.dim = number(self.backdrop.dim, 0, 90),
             "fps" => self.backdrop.fps = number(self.backdrop.fps, 1, 30),
             "loop" => self.backdrop.looped = flag(self.backdrop.looped),
+            "gpu" => self.backdrop.gpu = flag(self.backdrop.gpu),
             "gadgets" => {
                 self.gadgets = v
                     .split(',')
@@ -579,7 +584,8 @@ impl Screen {
             "{s}.on = {}\n{s}.turn = {turn}\n{s}.short = {}\n{s}.brightness = {}\n\
              {s}.quality = {}\n{s}.rate = {}\n{s}.resend = {}\n{s}.layout = {}\n\
              {s}.gadgets = {}\n{s}.places = {}\n{s}.keep = {}\n{s}.background = {}\n\
-             {s}.color = {:06x}\n{s}.fit = {}\n{s}.dim = {}\n{s}.fps = {}\n{s}.loop = {}\n",
+             {s}.color = {:06x}\n{s}.fit = {}\n{s}.dim = {}\n{s}.fps = {}\n{s}.loop = {}\n\
+             {s}.gpu = {}\n",
             self.on,
             self.short,
             self.brightness,
@@ -596,6 +602,7 @@ impl Screen {
             b.dim,
             b.fps,
             b.looped,
+            b.gpu,
         )
     }
 }
@@ -1010,6 +1017,7 @@ mod tests {
             dim: 40,
             fps: 24,
             looped: false,
+            gpu: false,
         };
         let back = UsbScreens::parse(&all.to_text());
         assert_eq!(back, all);

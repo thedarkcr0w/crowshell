@@ -31,6 +31,7 @@ impl Part {
     }
 
     /// Whether it looks as another does, where the other does.
+    #[cfg(test)]
     pub fn same(&self, o: &Part) -> bool {
         self.at == o.at
             && (self.px.width, self.px.height) == (o.px.width, o.px.height)
@@ -39,7 +40,22 @@ impl Part {
 }
 
 /// Draws a gadget at `(x, y)`, `scale` times its size, into a picture of its own.
-pub fn part(kit: &Kit, g: &dyn Gadget, (x, y, scale): (f32, f32, f32)) -> Part {
+pub fn part(kit: &Kit, g: &dyn Gadget, at: (f32, f32, f32)) -> Part {
+    let mut p = Part::default();
+    redraw(kit, g, at, &mut p);
+    p
+}
+
+/// Draws a gadget again as [`part`] does; when it looks other than `part`, that becomes it,
+/// and where it was and is now is given back. Drawn on the thread's software Direct3D device (WARP), which gives its memory back
+/// by itself between pictures: Direct2D's own software renderer draws a gadget in a sixth of
+/// the time but keeps some 18 MB more for good (measured).
+pub fn redraw(
+    kit: &Kit,
+    g: &dyn Gadget,
+    (x, y, scale): (f32, f32, f32),
+    part: &mut Part,
+) -> Option<(i32, i32, i32, i32)> {
     let (w, h) = g.size();
     // Some draw a little beyond their size (letters' tops, glows): room for that around it.
     let m = (w.max(h) * scale * 0.04).ceil().max(4.0);
@@ -55,16 +71,18 @@ pub fn part(kit: &Kit, g: &dyn Gadget, (x, y, scale): (f32, f32, f32)) -> Part {
             });
         });
     });
-    match drawn {
-        Ok(px) => Part {
-            px,
-            at: (left as i32, top as i32),
-        },
-        Err(e) => {
-            eprintln!("USB screen gadget not drawn: {e}");
-            Part::default()
-        }
+    let px = drawn
+        .inspect_err(|e| eprintln!("USB screen gadget not drawn: {e}"))
+        .ok()?;
+    let at = (left as i32, top as i32);
+    let size = (px.width, px.height);
+    if part.at == at && (part.px.width, part.px.height) == size && part.px.data == px.data {
+        return None;
     }
+    let was = part.area();
+    part.px = px;
+    part.at = at;
+    Some(union(was, part.area()))
 }
 
 /// The picture a screen is sent, kept as it was sent.

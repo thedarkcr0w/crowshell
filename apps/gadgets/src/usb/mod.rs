@@ -337,15 +337,19 @@ impl Host {
         let said = self.said_tx.clone();
         let serial = cfg.serial.clone();
         let resend = Duration::from_millis(u64::from(cfg.resend));
-        let port = device::Real(serial.clone());
         let spawned = std::thread::Builder::new()
             .name("usb-screen".into())
             .spawn(move || {
-                device::run(port, rx, resend, |s| {
+                let say = |s| {
                     if said.send((serial.clone(), s)).is_ok() {
                         win.post(SAID, 0, 0);
                     }
-                });
+                };
+                if awake() {
+                    device::run(Dropping, rx, resend, say);
+                } else {
+                    device::run(device::Real(serial.clone()), rx, resend, say);
+                }
             });
         if let Err(e) = spawned {
             eprintln!("USB screen not started: {e}");
@@ -538,27 +542,21 @@ impl Host {
         let whole = (0, 0, w as i32, h as i32);
         let mut areas = Vec::new();
         if s.all || s.parts.len() != s.pieces.len() {
-            s.parts = s
-                .pieces
-                .iter()
-                .zip(&at)
-                .map(|(p, at)| {
-                    p.try_borrow()
-                        .map_or_else(|_| Part::default(), |p| compose::part(kit, &*p.gadget, *at))
-                })
-                .collect();
+            s.parts.resize_with(s.pieces.len(), Part::default);
+            s.all = true;
             areas.push(whole);
-        } else {
-            for (i, d) in s.dirty.iter().enumerate() {
-                let (Some(p), Some(at), true) = (s.pieces.get(i), at.get(i), *d) else {
-                    continue;
-                };
-                let Ok(p) = p.try_borrow() else { continue };
-                let new = compose::part(kit, &*p.gadget, *at);
-                if !new.same(&s.parts[i]) {
-                    areas.push(compose::union(s.parts[i].area(), new.area()));
-                    s.parts[i] = new;
-                }
+        }
+        let once = s.all;
+        for (i, part) in s.parts.iter_mut().enumerate() {
+            let (Some(p), Some(at)) = (s.pieces.get(i), at.get(i)) else {
+                continue;
+            };
+            if !(s.all || s.dirty.get(i).copied().unwrap_or(true)) {
+                continue;
+            }
+            let Ok(p) = p.try_borrow() else { continue };
+            if let Some(a) = compose::redraw(kit, &*p.gadget, *at, part) {
+                areas.push(a);
             }
         }
         s.all = false;
@@ -594,6 +592,10 @@ impl Host {
             }
             let _ = s.tx.send(Ask::Frame(Arc::new(pic)));
         }
+        if once {
+            // What was used to draw all of it (and to read a background) is let go of.
+            crow_win32::memory::give_back();
+        }
     }
 
     /// The displays went off or on, the PC was locked or unlocked.
@@ -618,6 +620,7 @@ impl Host {
                     // Let go of what is kept to draw it; all of it is drawn again later.
                     s.picture = None;
                     s.parts = Vec::new();
+                    crow_win32::memory::give_back();
                 } else {
                     s.all = true;
                     win.post(COMPOSE, s.key, 0);
@@ -802,6 +805,48 @@ impl WindowHandler for Host {
 fn awake() -> bool {
     std::env::var_os("CROWSHELL_TEST_MONITOR").is_some()
         && std::env::var_os("CROWSHELL_MEASURE_AWAKE").is_some()
+}
+
+/// Measuring: a screen that is not there, which answers as the 9.16" bar does and lets every
+/// picture fall: all is drawn and made as for the real one, nothing touches a device.
+struct Dropping;
+
+struct Dropped {
+    greeted: bool,
+}
+
+impl crow_win32::usbscreen::Link for Dropped {
+    fn put(&mut self, _: crow_win32::usbscreen::Checked<'_>) -> crow_win32::Result<()> {
+        Ok(())
+    }
+
+    fn get(&mut self, into: &mut [u8], _ms: u32) -> crow_win32::Result<usize> {
+        let n = into.len().min(crow_win32::usbscreen::PACKET);
+        into[..n].fill(0);
+        // The handshake's answer (the bar, built in upright), then acknowledgements.
+        (into[0], into[1], into[8]) = (3, 0xFF, 1);
+        if !self.greeted {
+            (into[20], into[22]) = (1, 2);
+            self.greeted = true;
+        }
+        Ok(n)
+    }
+}
+
+impl device::Port for Dropping {
+    type Link = Dropped;
+
+    fn here(&self) -> bool {
+        true
+    }
+
+    fn wire(&self) -> crow_win32::usbscreen::Wire {
+        crow_win32::usbscreen::Wire::Ly
+    }
+
+    fn open(&mut self) -> crow_win32::Result<Dropped> {
+        Ok(Dropped { greeted: false })
+    }
 }
 
 /// Raises the host's [`WOKE`] when the settings change, the test picture is asked for, USB
