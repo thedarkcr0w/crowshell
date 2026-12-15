@@ -9,7 +9,7 @@ them with install.ps1 as make-setup.ps1 does, but never with anybody's settings:
 it comes. The version is the workspace's, in Cargo.toml ([workspace.package] version), which is
 the one every program says it is (crow_config::CROWSHELL_VERSION).
 
-The ZIP has one folder, CrowShell-<version>, with bin\ (the programs), install.ps1, Setup.cmd,
+The ZIP has one folder, CrowShell-<version>, with bin\ (the programs, and FFmpeg's DLLs for Video in bin\ffmpeg, from vendor\ffmpeg: scripts\get-ffmpeg.ps1), install.ps1, Setup.cmd,
 Uninstall.cmd, version.txt, LICENSE and Read me.txt. Settings > About downloads it, checks its SHA-256
 (GitHub's digest of the asset, else the .sha256 file), and runs install.ps1 -From bin with
 nothing else: the settings of the user who updates stay as they are.
@@ -47,6 +47,9 @@ if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') { throw "$version is
 $install = Join-Path $PSScriptRoot 'install.ps1'
 $apps = (Select-String -Path $install -Pattern '^\$apps = (.*)$').Matches[0].Groups[1].Value
 $apps = $apps -split ',' | ForEach-Object { $_.Trim().Trim("'") }
+# FFmpeg's DLLs for Video, from vendor\ffmpeg: before anything is made.
+. (Join-Path $PSScriptRoot 'ffmpeg-dlls.ps1')
+$vendor = Find-Ffmpeg $repo
 foreach ($a in $apps) {
     if (-not (Test-Path (Join-Path $Release "$a.exe"))) {
         throw "$a.exe is not built in $Release (cargo build --release)"
@@ -63,6 +66,7 @@ foreach ($f in $zip, $sum) { if (Test-Path $f) { Remove-Item $f -Force } }
 $bin = Join-Path $folder 'bin'
 New-Item -ItemType Directory -Force -Path $bin | Out-Null
 foreach ($a in $apps) { Copy-Item (Join-Path $Release "$a.exe") $bin }
+Write-FfmpegFolder $vendor (Join-Path $bin 'ffmpeg')
 Copy-Item $install $folder
 # The license goes with the programs: CC BY-NC-SA 4.0 asks that it does.
 Copy-Item (Join-Path $repo 'LICENSE') $folder
@@ -103,6 +107,9 @@ To take it away again: Uninstall.cmd.
 
 CrowShell is licensed under CC BY-NC-SA 4.0 (LICENSE): use it, change it and share it, with
 credit, not commercially, and under the same license.
+
+Video plays films through FFmpeg 9.1, which is licensed under the LGPL v3 and comes unmodified
+in bin\ffmpeg (README.txt there says where its source is).
 "@ | Set-Content (Join-Path $folder 'Read me.txt') -Encoding utf8
 
 # Windows' tar writes ZIPs with forward slashes, which every unpacker reads (Compress-Archive

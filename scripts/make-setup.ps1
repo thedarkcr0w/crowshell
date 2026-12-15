@@ -34,6 +34,9 @@ if (-not $Zip) { $Zip = Join-Path $repo 'target\setup\CrowShell-Setup.zip' }
 $install = Join-Path $PSScriptRoot 'install.ps1'
 $apps = (Select-String -Path $install -Pattern '^\$apps = (.*)$').Matches[0].Groups[1].Value
 $apps = $apps -split ',' | ForEach-Object { $_.Trim().Trim("'") }
+# FFmpeg's DLLs for Video, from vendor\ffmpeg: before anything is made.
+. (Join-Path $PSScriptRoot 'ffmpeg-dlls.ps1')
+$vendor = Find-Ffmpeg $repo
 foreach ($a in $apps) {
     if (-not (Test-Path (Join-Path $release "$a.exe"))) {
         throw "$a.exe is not built in $release (cargo build --release)"
@@ -44,6 +47,7 @@ if (Test-Path $out) { Remove-Item $out -Recurse -Force }
 $bin = Join-Path $out 'bin'
 New-Item -ItemType Directory -Force -Path $bin | Out-Null
 foreach ($a in $apps) { Copy-Item (Join-Path $release "$a.exe") $bin }
+Write-FfmpegFolder $vendor (Join-Path $bin 'ffmpeg')
 Copy-Item $install $out
 
 $setupArgs = '-From "%~dp0bin"'
@@ -95,6 +99,9 @@ Windows may say it protected the PC, because the programs are not signed: "More 
 
 Whether CrowShell starts beside Explorer or in its place is chosen in CrowShell Settings, Dock.
 To take it away again: Uninstall.cmd.
+
+Video plays films through FFmpeg 9.1, which is licensed under the LGPL v3 and comes unmodified
+in bin\ffmpeg (README.txt there says where its source is).
 "@ | Set-Content (Join-Path $out 'Read me.txt') -Encoding utf8
 
 if (Test-Path $Zip) { Remove-Item $Zip -Force }

@@ -44,6 +44,14 @@ const SOUNDS: [&str; 25] = [
     ".m3u", ".m3u8", ".wpl",
 ];
 
+/// CrowShell's films, through FFmpeg.
+const VIDEO: &str = "crowshell-video.exe";
+const FILMS: [&str; 26] = [
+    ".mkv", ".mp4", ".m4v", ".avi", ".mov", ".webm", ".wmv", ".flv", ".ts", ".m2ts", ".mts",
+    ".mpg", ".mpeg", ".vob", ".ogv", ".3gp", ".3g2", ".asf", ".divx", ".f4v", ".m2v", ".mxf",
+    ".rm", ".rmvb", ".mk3d", ".evo",
+];
+
 /// CrowShell's Notepad and Write.
 const NOTEPAD: &str = "crowshell-notepad.exe";
 const TEXTS: [&str; 14] = [
@@ -141,9 +149,10 @@ fn cannot_open(h: &IAssocHandler, explorer: bool) -> bool {
 
 /// CrowShell's own programs for it, the one to look at it first.
 fn own(assoc: &str) -> impl Iterator<Item = (&'static str, &'static str)> + use<> {
-    let all: [(&[&str], _, _); 7] = [
+    let all: [(&[&str], _, _); 8] = [
         (&PICTURES, PHOTOS, "Photos (CrowShell)"),
         (&PAINTED, PAINT, "Paint (CrowShell)"),
+        (&FILMS, VIDEO, "Video (CrowShell)"),
         (&SOUNDS, PLAYER, "Player (CrowShell)"),
         (&TEXTS, NOTEPAD, "Notepad (CrowShell)"),
         (&WRITTEN, WRITE, "Write (CrowShell)"),
@@ -369,6 +378,8 @@ mod tests {
         assert_eq!(of(".png"), [PHOTOS, PAINT]);
         assert_eq!(of(".txt"), [NOTEPAD, WRITE]);
         assert_eq!(of(".wpl"), [PLAYER]);
+        assert_eq!(of(".mkv"), [VIDEO, PLAYER]);
+        assert_eq!(of(".flv"), [VIDEO]);
         assert!(of(".docx").is_empty());
     }
 

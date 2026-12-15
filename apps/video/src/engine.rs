@@ -1601,6 +1601,69 @@ mod tests {
         assert!(t.join().unwrap());
     }
 
+    /// The first picture that comes after the last seek.
+    fn first_picture(e: &Engine, signal: &Signal) -> Option<f64> {
+        let until = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < until {
+            let serial = e.shared.serial.load(Relaxed);
+            match e.shared.pictures.try_pop() {
+                Some(Pic::Frame(p)) if p.serial == serial => return Some(p.pts),
+                Some(_) => continue,
+                None => signal.wait(Some(Duration::from_millis(50))),
+            }
+        }
+        None
+    }
+
+    /// A film opened without a window, paused (so nothing is heard): its pictures come, a
+    /// seek lands where it was asked to, another sound track can be chosen.
+    #[test]
+    fn plays_a_film_paused_and_seeks() {
+        if ffmpeg::api().is_err() {
+            eprintln!("skipped: no FFmpeg");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("crow-video-engine-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let film = dir.join("e.mkv");
+        let t = ffmpeg::TestFilm {
+            frames: 75,
+            subtitles: vec![(0.5, 1.5, "Hi".into()), (2.2, 2.6, "There".into())],
+            ..Default::default()
+        };
+        ffmpeg::write_test_film(&film, &t).unwrap();
+        let signal: Arc<Signal> = Arc::default();
+        let wish = Wish {
+            start: 0.0,
+            audio: None,
+            subtitle: Some(Some(2)),
+            hardware: false,
+            deinterlace: Deinterlace::Auto,
+            speed: 1.0,
+            volume: 0.0,
+            muted: true,
+            sound: Sound::default(),
+            paused: true,
+        };
+        let e = Engine::open(&film.to_string_lossy(), wish, None, 0, signal.clone(), || None);
+        let first = first_picture(&e, &signal).expect("a picture");
+        assert!(first.abs() < 0.05, "{first}");
+        let o = e.shared.opened().unwrap();
+        assert_eq!((o.video, o.audio, o.subtitle), (Some(0), Some(1), Some(2)));
+        assert!((o.duration.unwrap() - 3.0).abs() < 0.1);
+        for at in [2.2, 0.8, 1.96] {
+            e.seek(at, true);
+            let p = first_picture(&e, &signal).expect("a picture after the seek");
+            assert!((p - at).abs() < 0.041, "{at}: {p}");
+        }
+        // The subtitles read from there.
+        std::thread::sleep(Duration::from_millis(300));
+        let (_, subs) = e.shared.take_subtitles();
+        assert!(subs.iter().any(|s| s.parts == [ffmpeg::SubPart::Text("There".into())]));
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_clock_runs_at_its_speed() {
         let c = Clock::default();

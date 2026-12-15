@@ -371,6 +371,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "crowshell-video"
+version = "0.1.0"
+dependencies = [
+ "crow-render",
+ "crow-theme",
+ "crow-ui",
+ "crow-win32",
+]
+
+[[package]]
 name = "crowshell-write"
 version = "0.1.0"
 dependencies = [
