@@ -665,32 +665,43 @@ pub struct Seen {
     pub name: String,
     /// The turn its answer asks for (what "as the screen says" is).
     pub turn: u32,
+    /// Its size as its maker's app draws it, 0 x 0 until it answered; the rows of the shorter
+    /// picture (`height` when there is no such choice); how far its pictures are turned
+    /// before they are sent (`crow_win32::usbscreen::Panel`).
+    pub width: u32,
+    pub height: u32,
+    pub short: u32,
+    pub base: u32,
+    /// No screen of its model was ever tried by CrowShell.
+    pub untested: bool,
     /// How it goes, in words: "Showing 3 gadgets", "In use by another app" ...
     pub status: String,
     /// Whether `status` is bad news.
     pub trouble: bool,
-    /// Its size in pixels, as built in (before it is turned); 0 while unknown.
-    pub width: u32,
-    pub height: u32,
-    /// The rows Thermalright's own app sends, where it sends fewer than there are (0: none).
-    pub short_rows: u32,
 }
 
-/// The 9.16" bar's size, while a screen has not said what it is.
+/// The 9.16" bar's size and short rows, while a screen has not said what it is.
 pub const BAR: (u32, u32, u32) = (1920, 480, 462);
 
 /// The size a screen is drawn at, upright as the user sees it, and how far that is turned to
-/// be sent (clockwise): of its settings and what it said of itself.
+/// be sent (clockwise): of its settings and what it said of itself (as the program that draws
+/// works it out from `crow_win32::usbscreen::Panel::wire`).
 pub fn canvas(cfg: &Screen, seen: Option<&Seen>) -> (u32, u32, u32) {
-    let (w, h, short) = match seen {
-        Some(s) if s.width > 0 && s.height > 0 => (s.width, s.height, s.short_rows),
-        _ => BAR,
+    let (w, h, short, base) = match seen {
+        Some(s) if s.width > 0 && s.height > 0 => (s.width, s.height, s.short, s.base),
+        _ => (BAR.0, BAR.1, BAR.2, 0),
     };
     let rows = if cfg.short && short > 0 { short } else { h };
+    // As it goes over the wire.
+    let (w, h) = if base % 180 == 90 {
+        (rows, w)
+    } else {
+        (w, rows)
+    };
     let degrees = cfg.turn.unwrap_or_else(|| seen.map_or(0, |s| s.turn));
     match degrees {
-        90 | 270 => (rows, w, degrees),
-        _ => (w, rows, degrees),
+        90 | 270 => (h, w, degrees),
+        _ => (w, h, degrees),
     }
 }
 
@@ -727,9 +738,19 @@ impl State {
                 }
                 "status" => s.status = v.into(),
                 "trouble" => s.trouble = v == "true",
-                "width" => s.width = v.parse().unwrap_or(0).min(8192),
-                "height" => s.height = v.parse().unwrap_or(0).min(8192),
-                "short_rows" => s.short_rows = v.parse().unwrap_or(0).min(8192),
+                "size" => {
+                    let size = v.split_once('x').and_then(|(w, h)| {
+                        let n = |t: &str| t.trim().parse::<u32>().ok().filter(|n| *n <= 8192);
+                        Some((n(w)?, n(h)?))
+                    });
+                    (s.width, s.height) = size.unwrap_or((0, 0));
+                }
+                "short" => s.short = v.parse().ok().filter(|n| *n <= 8192).unwrap_or(0),
+                "base" => {
+                    let d = v.parse().ok().filter(|d| [0, 90, 180, 270].contains(d));
+                    s.base = d.unwrap_or(0);
+                }
+                "untested" => s.untested = v == "true",
                 _ => {}
             }
         }
@@ -744,14 +765,16 @@ impl State {
                 let k = &s.serial;
                 format!(
                     "{k}.name = {}\n{k}.turn = {}\n{k}.status = {}\n{k}.trouble = {}\n\
-                     {k}.width = {}\n{k}.height = {}\n{k}.short_rows = {}\n",
+                     {k}.size = {}x{}\n{k}.short = {}\n{k}.base = {}\n{k}.untested = {}\n",
                     one_line(&s.name),
                     s.turn,
                     one_line(&s.status),
                     s.trouble,
                     s.width,
                     s.height,
-                    s.short_rows,
+                    s.short,
+                    s.base,
+                    s.untested,
                 )
             })
             .collect()
@@ -846,29 +869,51 @@ mod tests {
         s.turn = 180;
         s.status = "In use by another app\r\n(close it)".into();
         s.trouble = true;
-        (s.width, s.height, s.short_rows) = (1920, 480, 462);
+        (s.width, s.height, s.short, s.base, s.untested) = (1280, 480, 480, 90, true);
         let name = s.name.clone();
         let back = State::parse(&st.to_text());
         let b = back.get("202551DDCA23").unwrap();
+        assert_eq!((b.turn, b.trouble), (180, true));
         assert_eq!(
-            (b.turn, b.trouble, b.width, b.height, b.short_rows),
-            (180, true, 1920, 480, 462)
+            (b.width, b.height, b.short, b.base, b.untested),
+            (1280, 480, 480, 90, true)
         );
-        // What is drawn: 462 rows unless asked for all, turned as it says or as the user said.
+        // Sizes that make no sense are none.
+        let odd = State::parse("X.size = 99999x1\nX.base = 45\nX.short = -1\nY.size = 3\n");
+        let x = odd.get("X").unwrap();
+        assert_eq!((x.width, x.height, x.base, x.short), (0, 0, 0, 0));
+        // What is drawn: the bar's 462 rows unless asked for all, turned as it says or as the
+        // user said; a screen sent standing is drawn lying.
+        let bar = Seen {
+            width: 1920,
+            height: 480,
+            short: 462,
+            turn: 180,
+            ..Default::default()
+        };
         let mut cfg = Screen::new("x");
-        assert_eq!(canvas(&cfg, Some(b)), (1920, 462, 180));
+        assert_eq!(canvas(&cfg, Some(&bar)), (1920, 462, 180));
         assert_eq!(canvas(&cfg, None), (1920, 462, 0));
         cfg.short = false;
-        assert_eq!(canvas(&cfg, Some(b)), (1920, 480, 180));
+        assert_eq!(canvas(&cfg, Some(&bar)), (1920, 480, 180));
         cfg.turn = Some(90);
-        assert_eq!(canvas(&cfg, Some(b)), (480, 1920, 90));
-        // A round screen of 480 x 480 with no short rows.
+        assert_eq!(canvas(&cfg, Some(&bar)), (480, 1920, 90));
+        cfg.turn = None;
+        assert_eq!(canvas(&cfg, Some(b)), (480, 1280, 180));
+        let standing = Seen {
+            turn: 90,
+            ..b.clone()
+        };
+        assert_eq!(canvas(&cfg, Some(&standing)), (1280, 480, 90));
+        cfg.turn = Some(0);
+        assert_eq!(canvas(&cfg, Some(&standing)), (480, 1280, 0));
+        // A round screen of 480 x 480.
         let round = Seen {
             width: 480,
             height: 480,
+            short: 480,
             ..Default::default()
         };
-        cfg.short = true;
         cfg.turn = None;
         assert_eq!(canvas(&cfg, Some(&round)), (480, 480, 0));
         assert_eq!(b.status, "In use by another app  (close it)");

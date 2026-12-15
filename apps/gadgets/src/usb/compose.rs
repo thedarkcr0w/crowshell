@@ -2,7 +2,7 @@
 //! code at the size it has there; and the test picture, which says which way up the screen
 //! is.
 //!
-//! The picture that is sent is kept ([`Picture`]), already turned and darkened as the user
+//! The picture that is sent is kept ([`Kept`]), already turned and darkened as the user
 //! said: when a gadget changes, only its own box is drawn again (into a small picture of its
 //! own, [`part`]) and put over the background there; when a film's picture comes, all of it is
 //! put together again from what is kept, without drawing anything.
@@ -68,7 +68,7 @@ pub fn part(kit: &Kit, g: &dyn Gadget, (x, y, scale): (f32, f32, f32)) -> Part {
 }
 
 /// The picture a screen is sent, kept as it was sent.
-pub struct Picture {
+pub struct Kept {
     /// Upright, as the user sees it.
     pub size: (u32, u32),
     /// How far it is turned, clockwise: 0, 90, 180 or 270.
@@ -82,7 +82,7 @@ pub struct Picture {
     row: Vec<u8>,
 }
 
-impl Picture {
+impl Kept {
     /// `color` is `0xRRGGBB`; `brightness` in percent.
     pub fn new(size: (u32, u32), degrees: u32, color: u32, brightness: u32) -> Self {
         let b = brightness.min(100);
@@ -406,7 +406,7 @@ mod tests {
         let want = slow(size, [10, 20, 30], Some(&back), &parts);
         for degrees in [0, 90, 180, 270] {
             for bright in [100, 40] {
-                let mut p = Picture::new(size, degrees, 0x1E140A, bright);
+                let mut p = Kept::new(size, degrees, 0x1E140A, bright);
                 p.redo((0, 0, 24, 10), Some(&back), &parts);
                 let mut dimmed = want.clone();
                 dim(&mut dimmed, bright);
@@ -422,7 +422,7 @@ mod tests {
 
     #[test]
     fn areas_out_of_the_picture_are_left_alone() {
-        let mut p = Picture::new((4, 4), 0, 0xFFFFFF, 100);
+        let mut p = Kept::new((4, 4), 0, 0xFFFFFF, 100);
         p.redo((-10, -10, 5, 5), None, &[]);
         p.redo((4, 0, 5, 5), None, &[]);
         p.redo((0, 0, 0, 0), None, &[]);
