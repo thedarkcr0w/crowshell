@@ -80,7 +80,9 @@ fn work(url: &str, slot: &(Mutex<Wanted>, Condvar), stop: &Arc<AtomicBool>, win:
             }
         };
         if opened.is_none() {
-            let Ok(input) = Input::open(url, stop.clone()) else { return };
+            let Ok(input) = Input::open(url, stop.clone()) else {
+                return;
+            };
             let Some(v) = input
                 .streams()
                 .into_iter()
@@ -97,7 +99,9 @@ fn work(url: &str, slot: &(Mutex<Wanted>, Condvar), stop: &Arc<AtomicBool>, win:
             let (tb, start) = (input.time_base(v.index), input.start());
             opened = Some((input, d, v.index, tb, start, aspect));
         }
-        let Some((input, dec, index, tb, start, aspect)) = &mut opened else { return };
+        let Some((input, dec, index, tb, start, aspect)) = &mut opened else {
+            return;
+        };
         if input.seek(at, Seek::Before).is_err() {
             continue;
         }

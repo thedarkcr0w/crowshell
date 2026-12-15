@@ -22,9 +22,9 @@ mod copies;
 mod display;
 mod edited;
 mod ellipsis;
+pub mod ffmpeg;
 mod fontfile;
 mod fonts;
-pub mod ffmpeg;
 mod frames;
 #[cfg(test)]
 #[path = "../../../build/fuzz.rs"]

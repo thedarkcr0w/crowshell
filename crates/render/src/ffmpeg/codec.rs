@@ -140,7 +140,12 @@ impl Decoder {
             }
             if let Some(cs) = charset {
                 let v = c(cs);
-                check((a.av_opt_set)(ctx.cast(), c"sub_charenc".as_ptr(), v.as_ptr(), 0))?;
+                check((a.av_opt_set)(
+                    ctx.cast(),
+                    c"sub_charenc".as_ptr(),
+                    v.as_ptr(),
+                    0,
+                ))?;
             }
             check((a.avcodec_open2)(ctx, codec, core::ptr::null_mut()))?;
             Ok(d.take())
@@ -254,7 +259,12 @@ impl Decoder {
     /// The size subtitle pictures are placed in (the film's, for Blu-ray's and DVD's).
     pub fn canvas(&self) -> (u32, u32) {
         // SAFETY: our own context.
-        unsafe { ((*self.ctx).width.max(0) as u32, (*self.ctx).height.max(0) as u32) }
+        unsafe {
+            (
+                (*self.ctx).width.max(0) as u32,
+                (*self.ctx).height.max(0) as u32,
+            )
+        }
     }
 }
 
@@ -301,10 +311,10 @@ pub enum SubPart {
 unsafe fn bitmap(r: &AVSubtitleRect) -> SubPart {
     let (w, h) = (r.w as usize, r.h as usize);
     let colors = r.nb_colors.clamp(0, 256) as usize;
-    // SAFETY: as the caller promises.
     let palette: &[u32] = if r.data[1].is_null() || colors == 0 {
         &[]
     } else {
+        // SAFETY: as the caller promises: `nb_colors` words.
         unsafe { core::slice::from_raw_parts(r.data[1] as *const u32, colors) }
     };
     let pitch = r.linesize[0].max(0) as usize;

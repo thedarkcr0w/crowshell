@@ -138,12 +138,10 @@ impl AudioFilter {
     /// went in.
     pub fn new(chain: &str, rate: u32) -> Result<Self> {
         let a = api()?;
-        let args = format!(
-            "sample_rate={rate}:sample_fmt=flt:channel_layout=stereo:time_base=1/{rate}"
-        );
-        let whole = format!(
-            "{chain},aformat=sample_fmts=flt:channel_layouts=stereo:sample_rates={rate}"
-        );
+        let args =
+            format!("sample_rate={rate}:sample_fmt=flt:channel_layout=stereo:time_base=1/{rate}");
+        let whole =
+            format!("{chain},aformat=sample_fmts=flt:channel_layouts=stereo:sample_rates={rate}");
         // SAFETY: the graph is ours (freed on drop, with its filters); the in- and outputs
         // are freed here; strings outlive the calls and the names are copied by FFmpeg.
         unsafe {

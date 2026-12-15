@@ -70,10 +70,7 @@ fn opens_decodes_and_seeks() {
         "a.mkv",
         &TestFilm {
             frames: 50,
-            subtitles: vec![
-                (0.2, 0.9, "Hello".into()),
-                (1.0, 1.5, "Two\nlines".into()),
-            ],
+            subtitles: vec![(0.2, 0.9, "Hello".into()), (1.0, 1.5, "Two\nlines".into())],
             ..Default::default()
         },
     );
@@ -105,7 +102,7 @@ fn opens_decodes_and_seeks() {
     d.flush();
     let after = decode_all(&mut input, &mut d, 0, 5);
     let first = after[0].0 as f64 * tb;
-    assert!(first <= 1.2 + 0.001 && first >= 0.8 - 0.001, "{first}");
+    assert!((0.799..=1.201).contains(&first), "{first}");
     assert_eq!(after[0].1, test_level((first * 25.0).round() as u32));
     input.seek(1.2, Seek::Nearest).unwrap();
     d.flush();
@@ -234,7 +231,10 @@ fn a_missing_file_says_so() {
         .err()
         .unwrap();
     assert!(!e.text.is_empty());
-    assert_eq!(ass_text("0,0,Default,,0,0,0,,{\\i1}Hi{\\i0}\\Nyou"), "Hi\nyou");
+    assert_eq!(
+        ass_text("0,0,Default,,0,0,0,,{\\i1}Hi{\\i0}\\Nyou"),
+        "Hi\nyou"
+    );
 }
 
 use super::codec::ass_text;

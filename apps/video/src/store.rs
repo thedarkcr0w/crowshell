@@ -92,7 +92,11 @@ impl Settings {
             };
             match k.trim() {
                 "volume" => {
-                    s.volume = v.parse().ok().filter(|x: &f32| (0.0..=2.0).contains(x)).unwrap_or(s.volume);
+                    s.volume = v
+                        .parse()
+                        .ok()
+                        .filter(|x: &f32| (0.0..=2.0).contains(x))
+                        .unwrap_or(s.volume);
                 }
                 "muted" => s.muted = flag(s.muted),
                 "repeat" => {
@@ -272,7 +276,9 @@ pub fn leave(files: &[String]) -> std::io::Result<()> {
 
 /// The files others left.
 pub fn left() -> Vec<String> {
-    let Some(dir) = folder() else { return Vec::new() };
+    let Some(dir) = folder() else {
+        return Vec::new();
+    };
     let mut v = Vec::new();
     for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -306,7 +312,10 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
-        assert_eq!(Settings::parse("volume = 9\nrepeat = x"), Settings::default());
+        assert_eq!(
+            Settings::parse("volume = 9\nrepeat = x"),
+            Settings::default()
+        );
     }
 
     #[test]

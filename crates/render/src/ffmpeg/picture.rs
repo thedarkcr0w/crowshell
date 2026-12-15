@@ -63,7 +63,12 @@ impl Scaler {
             self.key = key;
         }
         let mut data = vec![0u8; (w * h * 4) as usize];
-        let dst = [data.as_mut_ptr(), core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut()];
+        let dst = [
+            data.as_mut_ptr(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        ];
         let pitch = [(w * 4) as c_int, 0, 0, 0];
         // SAFETY: the frame's planes and pitches as FFmpeg gave them; `data` has `h` rows of
         // `w * 4` bytes.

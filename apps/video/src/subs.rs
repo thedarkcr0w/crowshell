@@ -186,13 +186,13 @@ impl Subs {
     }
 
     fn style(&mut self, r: &Renderer, px: u32) -> Option<&TextStyle> {
-        if !self.styles.contains_key(&px) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.styles.entry(px) {
             let s = r
                 .text_style(crow_theme::FONT, px as f32, WEIGHT_SEMIBOLD, Align::Center)
                 .and_then(|s| s.untrimmed())
                 .and_then(|s| s.wrapped())
                 .ok()?;
-            self.styles.insert(px, s);
+            e.insert(s);
         }
         self.styles.get(&px)
     }
@@ -219,11 +219,16 @@ impl Subs {
             ] {
                 c.text(&units, style, rect.offset(dx * edge, dy * edge), dark);
             }
-            c.text(&units, style, rect.offset(0.0, edge * 0.6), Color::rgba(0, 0, 0, 0.5));
+            c.text(
+                &units,
+                style,
+                rect.offset(0.0, edge * 0.6),
+                Color::rgba(0, 0, 0, 0.5),
+            );
             c.text(&units, style, rect, Color::rgba(255, 255, 255, 1.0));
         })
         .ok()
-        .map(|p| crop_rows(p))
+        .map(crop_rows)
     }
 }
 
@@ -263,7 +268,8 @@ pub fn read_file(path: &Path) -> Result<(Vec<Subtitle>, (u32, u32)), String> {
         .find(|s| s.media == Some(Media::Subtitle))
         .ok_or("There are no subtitles in this file.")?;
     let cs = charset(path);
-    let mut dec = Decoder::open_subtitles(&input, stream.index, cs.as_deref()).map_err(|e| e.text)?;
+    let mut dec =
+        Decoder::open_subtitles(&input, stream.index, cs.as_deref()).map_err(|e| e.text)?;
     let canvas = dec.canvas();
     let tb = input.time_base(stream.index);
     let start = input.start();
@@ -316,10 +322,22 @@ mod tests {
         assert_eq!(subs.at(1.5), [0]);
         assert!(subs.at(2.7).is_empty());
         let r = Renderer::new().unwrap();
-        let layers = subs.layers(&r, 0.0, 0.0, 1.0, [0.0, 0.0, 1280.0, 720.0], (1280.0, 720.0), 0.0);
+        let layers = subs.layers(
+            &r,
+            0.0,
+            0.0,
+            1.0,
+            [0.0, 0.0, 1280.0, 720.0],
+            (1280.0, 720.0),
+            0.0,
+        );
         assert_eq!(layers.len(), 2);
         let l = &layers[0].layer;
-        assert!(l.pixels.height > 20 && l.pixels.height < 120, "{}", l.pixels.height);
+        assert!(
+            l.pixels.height > 20 && l.pixels.height < 120,
+            "{}",
+            l.pixels.height
+        );
         assert!((layers[0].from - 1.0).abs() < 0.01);
         std::fs::remove_dir_all(&dir).unwrap();
     }

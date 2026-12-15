@@ -58,14 +58,22 @@ fn track(s: &StreamInfo) -> Vec<(String, String)> {
             if let Some(f) = s.fps {
                 add("Frame rate", fps(f));
             }
-            add("Pixels", format!("{}, {} bits", s.pixel_format, s.bit_depth));
+            add(
+                "Pixels",
+                format!("{}, {} bits", s.pixel_format, s.bit_depth),
+            );
             add("Matrix", s.matrix.clone());
             add("Primaries", s.primaries.clone());
             add("Transfer", s.transfer.clone());
             add("Range", s.range.clone());
             add(
                 "Scan",
-                if s.interlaced { "interlaced" } else { "progressive" }.into(),
+                if s.interlaced {
+                    "interlaced"
+                } else {
+                    "progressive"
+                }
+                .into(),
             );
             if s.rotation != 0.0 {
                 add("Turned", format!("{:.0}\u{B0}", s.rotation));
@@ -73,10 +81,7 @@ fn track(s: &StreamInfo) -> Vec<(String, String)> {
         }
         Some(Media::Audio) => {
             add("Sample rate", format!("{} Hz", s.sample_rate));
-            add(
-                "Channels",
-                format!("{} ({})", s.channels, s.layout),
-            );
+            add("Channels", format!("{} ({})", s.channels, s.layout));
             add("Samples", s.sample_format.clone());
         }
         _ => {}
@@ -105,7 +110,10 @@ pub fn sections(o: &Opened, playing: &[(String, String)]) -> Vec<Section> {
     let mut file = vec![
         ("Name".into(), crate::playlist::name(&o.url)),
         ("Where".into(), o.url.clone()),
-        ("Container".into(), format!("{} ({})", o.format.1, o.format.0)),
+        (
+            "Container".into(),
+            format!("{} ({})", o.format.1, o.format.0),
+        ),
     ];
     if let Some(d) = o.duration {
         file.push(("Length".into(), clock(d)));

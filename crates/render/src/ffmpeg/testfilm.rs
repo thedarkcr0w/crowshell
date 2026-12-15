@@ -179,7 +179,10 @@ pub fn write_test_film(path: &Path, t: &TestFilm) -> Result<()> {
             (*aenc).sample_fmt = AV_SAMPLE_FMT_S16;
             (*aenc).sample_rate = 48_000;
             (a.av_channel_layout_default)(&mut (*aenc).ch_layout, 2);
-            (*aenc).time_base = AVRational { num: 1, den: 48_000 };
+            (*aenc).time_base = AVRational {
+                num: 1,
+                den: 48_000,
+            };
             if global {
                 (*aenc).flags |= AV_CODEC_FLAG_GLOBAL_HEADER as c_int;
             }
@@ -202,7 +205,11 @@ pub fn write_test_film(path: &Path, t: &TestFilm) -> Result<()> {
         }
 
         if (*(*oc).oformat).flags as u32 & AVFMT_NOFILE == 0 {
-            check((a.avio_open)(&mut (*oc).pb, name.as_ptr(), AVIO_FLAG_WRITE as c_int))?;
+            check((a.avio_open)(
+                &mut (*oc).pb,
+                name.as_ptr(),
+                AVIO_FLAG_WRITE as c_int,
+            ))?;
             out.opened = true;
         }
         check((a.avformat_write_header)(oc, core::ptr::null_mut()))?;

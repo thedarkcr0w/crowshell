@@ -24,8 +24,8 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM,
-    DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM,
-    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_UNKNOWN,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_MWA_NO_ALT_ENTER, DXGI_MWA_NO_WINDOW_CHANGES, DXGI_PRESENT, DXGI_SCALING_STRETCH,
@@ -337,7 +337,9 @@ fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
     };
     if let (Err(_), Some(e)) = (&r, &errors) {
         // SAFETY: a blob's bytes live as long as it does.
-        let b = unsafe { core::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
+        let b = unsafe {
+            core::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize())
+        };
         eprintln!("video shader: {}", String::from_utf8_lossy(b));
     }
     r?;
@@ -438,6 +440,9 @@ struct Planes {
     /// The second chroma comes first (NV21).
     swapped: bool,
 }
+
+/// The views a picture is read through, how, and how much of the textures it fills.
+type Views = ([Option<ID3D11ShaderResourceView>; 3], Planes, (f32, f32));
 
 /// A texture of our own, written by the processor.
 struct Upload {
@@ -713,9 +718,13 @@ impl Screen {
         // SAFETY: a dynamic buffer of the uniforms' size, mapped for writing only while it is
         // written, under the lock.
         unsafe {
-            self.dev
-                .context
-                .Map(&self.pipe.uniforms, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m))?;
+            self.dev.context.Map(
+                &self.pipe.uniforms,
+                0,
+                D3D11_MAP_WRITE_DISCARD,
+                0,
+                Some(&mut m),
+            )?;
             core::ptr::copy_nonoverlapping(u, m.pData.cast::<Uniforms>(), 1);
             self.dev.context.Unmap(&self.pipe.uniforms, 0);
         }
@@ -724,7 +733,12 @@ impl Screen {
 
     fn draw_frame(&mut self, f: &Frame, look: &Look, size: (u32, u32)) -> Result<()> {
         let (views, planes, uv_max) = match f.on_card() {
-            Some(card) if matches!(card.format, ffmpeg::AV_PIX_FMT_NV12 | ffmpeg::AV_PIX_FMT_P010LE) => {
+            Some(card)
+                if matches!(
+                    card.format,
+                    ffmpeg::AV_PIX_FMT_NV12 | ffmpeg::AV_PIX_FMT_P010LE
+                ) =>
+            {
                 self.card_views(&card, (f.width(), f.height()))?
             }
             Some(_) => {
@@ -761,7 +775,11 @@ impl Screen {
         };
         u.extra = [
             if wide && transfer == 0.0 { 1.0 } else { 0.0 },
-            if planes.depth > 8 || transfer > 0.0 { 1.0 / 255.0 } else { 0.0 },
+            if planes.depth > 8 || transfer > 0.0 {
+                1.0 / 255.0
+            } else {
+                0.0
+            },
             1.0,
             0.0,
         ];
@@ -789,11 +807,7 @@ impl Screen {
     }
 
     /// Views of a picture where the card decoded it.
-    fn card_views(
-        &mut self,
-        card: &ffmpeg::hw::OnCard,
-        size: (u32, u32),
-    ) -> Result<([Option<ID3D11ShaderResourceView>; 3], Planes, (f32, f32))> {
+    fn card_views(&mut self, card: &ffmpeg::hw::OnCard, size: (u32, u32)) -> Result<Views> {
         let ten = card.format == ffmpeg::AV_PIX_FMT_P010LE;
         // SAFETY: the frame keeps its texture alive while this runs; borrowed, then a
         // reference of our own.
@@ -831,7 +845,10 @@ impl Screen {
                 some(v)
             };
             let pair = match ten {
-                true => [view(DXGI_FORMAT_R16_UNORM)?, view(DXGI_FORMAT_R16G16_UNORM)?],
+                true => [
+                    view(DXGI_FORMAT_R16_UNORM)?,
+                    view(DXGI_FORMAT_R16G16_UNORM)?,
+                ],
                 false => [view(DXGI_FORMAT_R8_UNORM)?, view(DXGI_FORMAT_R8G8_UNORM)?],
             };
             self.cards.insert(key, pair);
@@ -860,10 +877,7 @@ impl Screen {
     }
 
     /// The picture's planes, uploaded.
-    fn upload(
-        &mut self,
-        f: &Frame,
-    ) -> Result<([Option<ID3D11ShaderResourceView>; 3], Planes, (f32, f32))> {
+    fn upload(&mut self, f: &Frame) -> Result<Views> {
         let planes = match plan(f) {
             Some(p) => p,
             None => {
@@ -911,13 +925,14 @@ impl Screen {
         Ok((views, planes, (1.0, 1.0)))
     }
 
-    fn upload_bgra(
-        &mut self,
-        px: &Pixels,
-    ) -> Result<([Option<ID3D11ShaderResourceView>; 3], Planes, (f32, f32))> {
+    fn upload_bgra(&mut self, px: &Pixels) -> Result<Views> {
         let planes = Planes {
             mode: 2,
-            formats: [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN],
+            formats: [
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_FORMAT_UNKNOWN,
+            ],
             sizes: [(px.width, px.height), (0, 0), (0, 0)],
             count: 1,
             texel: [4, 0, 0],
@@ -978,7 +993,8 @@ impl Screen {
     }
 
     fn draw_layers(&mut self, layers: &[Layer], size: (u32, u32)) -> Result<()> {
-        self.layers.retain(|id, _| layers.iter().any(|l| l.id == *id));
+        self.layers
+            .retain(|id, _| layers.iter().any(|l| l.id == *id));
         for l in layers {
             if l.pixels.width == 0 || l.pixels.height == 0 || l.opacity <= 0.0 {
                 continue;
@@ -1060,7 +1076,6 @@ impl Drop for Screen {
         self.release();
     }
 }
-
 
 fn array_view(format: DXGI_FORMAT) -> D3D11_SHADER_RESOURCE_VIEW_DESC {
     D3D11_SHADER_RESOURCE_VIEW_DESC {
@@ -1211,7 +1226,11 @@ fn matrix(c: &Colors, p: &Planes, width: u32, height: u32) -> [[f32; 4]; 3] {
     let kg = 1.0 - kr - kb;
     let a = [
         [1.0, 0.0, 2.0 * (1.0 - kr)],
-        [1.0, -2.0 * (1.0 - kb) * kb / kg, -2.0 * (1.0 - kr) * kr / kg],
+        [
+            1.0,
+            -2.0 * (1.0 - kb) * kb / kg,
+            -2.0 * (1.0 - kr) * kr / kg,
+        ],
         [1.0, 2.0 * (1.0 - kb), 0.0],
     ];
     let d = p.depth.clamp(8, 16) as f32;
@@ -1228,7 +1247,11 @@ fn matrix(c: &Colors, p: &Planes, width: u32, height: u32) -> [[f32; 4]; 3] {
     let gray = p.mode == 3;
     let mut out = [[0.0f32; 4]; 3];
     for (row, a) in out.iter_mut().zip(a) {
-        let (cb, cr) = if p.swapped { (a[2], a[1]) } else { (a[1], a[2]) };
+        let (cb, cr) = if p.swapped {
+            (a[2], a[1])
+        } else {
+            (a[1], a[2])
+        };
         *row = match gray {
             true => [a[0] * ay, 0.0, 0.0, a[0] * by],
             false => [a[0] * ay, cb * ac, cr * ac, a[0] * by + (cb + cr) * bc],
@@ -1268,7 +1291,10 @@ mod tests {
         assert!(white.iter().all(|v| (v - 1.0).abs() < 1e-4), "{white:?}");
         // BT.709 red: Y 63, Cb 102, Cr 240.
         let red = apply(&m, 63.0 / 255.0, 102.0 / 255.0, 240.0 / 255.0);
-        assert!((red[0] - 1.0).abs() < 0.02 && red[1].abs() < 0.02 && red[2].abs() < 0.03, "{red:?}");
+        assert!(
+            (red[0] - 1.0).abs() < 0.02 && red[1].abs() < 0.02 && red[2].abs() < 0.03,
+            "{red:?}"
+        );
         // Ten bits in the high bits of 16 (P010): the same.
         let p10 = Planes {
             depth: 10,
@@ -1276,7 +1302,12 @@ mod tests {
             ..p
         };
         let m = matrix(&c, &p10, 1920, 1080);
-        let w = apply(&m, 940.0 * 64.0 / 65535.0, 512.0 * 64.0 / 65535.0, 512.0 * 64.0 / 65535.0);
+        let w = apply(
+            &m,
+            940.0 * 64.0 / 65535.0,
+            512.0 * 64.0 / 65535.0,
+            512.0 * 64.0 / 65535.0,
+        );
         assert!(w.iter().all(|v| (v - 1.0).abs() < 1e-3), "{w:?}");
         // Full range.
         let full = Colors { full: true, ..c };
@@ -1296,6 +1327,9 @@ mod tests {
         look.turn = 0;
         look.mirror = true;
         assert_eq!(corners(&look, (1.0, 1.0))[0][..2], [1.0, 0.0]);
-        assert_eq!(quad([0.0, 0.0, 100.0, 50.0], (100, 50)), [-1.0, 1.0, 1.0, -1.0]);
+        assert_eq!(
+            quad([0.0, 0.0, 100.0, 50.0], (100, 50)),
+            [-1.0, 1.0, 1.0, -1.0]
+        );
     }
 }

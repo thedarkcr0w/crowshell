@@ -15,12 +15,14 @@ pub const FILMS: &[&str] = &[
 
 /// Sound only, played when it is given.
 pub const SOUNDS: &[&str] = &[
-    "mp3", "flac", "wav", "m4a", "aac", "opus", "oga", "wma", "ac3", "eac3", "dts", "mka",
-    "aiff", "aif", "ape", "wv", "tta", "mpc", "alac", "amr",
+    "mp3", "flac", "wav", "m4a", "aac", "opus", "oga", "wma", "ac3", "eac3", "dts", "mka", "aiff",
+    "aif", "ape", "wv", "tta", "mpc", "alac", "amr",
 ];
 
 /// Subtitles that go with a film.
-pub const SUBTITLES: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "smi", "txt"];
+pub const SUBTITLES: &[&str] = &[
+    "srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "smi", "txt",
+];
 
 fn ext(p: &Path) -> String {
     p.extension()
@@ -46,9 +48,12 @@ pub fn is_subtitle(p: &Path) -> bool {
 /// A network stream rather than a file.
 pub fn is_url(s: &str) -> bool {
     let l = s.to_ascii_lowercase();
-    ["http://", "https://", "rtsp://", "rtsps://", "rtmp://", "rtmps://", "mms://", "srt://", "udp://", "rtp://"]
-        .iter()
-        .any(|p| l.starts_with(p))
+    [
+        "http://", "https://", "rtsp://", "rtsps://", "rtmp://", "rtmps://", "mms://", "srt://",
+        "udp://", "rtp://",
+    ]
+    .iter()
+    .any(|p| l.starts_with(p))
 }
 
 /// Explorer's order of names.
@@ -322,7 +327,15 @@ mod tests {
     fn finds_the_folders_films_and_subtitles() {
         let dir = std::env::temp_dir().join(format!("crow-video-list-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for f in ["b 10.mkv", "b 9.mp4", "notes.txt", "b 9.en.srt", "b 9.ass", "b 9.idx", "b 9.sub"] {
+        for f in [
+            "b 10.mkv",
+            "b 9.mp4",
+            "notes.txt",
+            "b 9.en.srt",
+            "b 9.ass",
+            "b 9.idx",
+            "b 9.sub",
+        ] {
             std::fs::write(dir.join(f), b"").unwrap();
         }
         let one = dir.join("b 9.mp4").to_string_lossy().into_owned();

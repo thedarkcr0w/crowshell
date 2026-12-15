@@ -34,9 +34,18 @@ impl Video {
         self.picture = pic;
         if !full {
             ui.text("Video", &st.heading, Rect::new(18.0, 4.0, 80.0, 36.0), TEXT);
-            if let Some(url) = self.list.current().filter(|_| self.engine.is_some() || self.still.is_some()) {
+            if let Some(url) = self
+                .list
+                .current()
+                .filter(|_| self.engine.is_some() || self.still.is_some())
+            {
                 let room = (w - crow_ui::caption::WIDTH - 90.0 - 24.0).max(0.0);
-                ui.text(&playlist::name(url), &st.body, Rect::new(90.0, 6.0, room, 32.0), MUTED);
+                ui.text(
+                    &playlist::name(url),
+                    &st.body,
+                    Rect::new(90.0, 6.0, room, 32.0),
+                    MUTED,
+                );
             }
         }
         // Dark around the picture; the window's own glass where nothing plays.
@@ -99,7 +108,9 @@ impl Video {
         let (dest, ..) = layout::fit((pic.w, pic.h), &fit, &self.view);
         let lift = if self.controls_seen() { BAR_H } else { 0.0 };
         let (delay, size) = (self.sub_delay, self.settings.subtitle_size);
-        let layers = self.subs.layers(ui.r, at, delay, size, dest, (pic.w, pic.h), lift);
+        let layers = self
+            .subs
+            .layers(ui.r, at, delay, size, dest, (pic.w, pic.h), lift);
         for t in layers {
             if t.from > at || at >= t.to {
                 continue;
@@ -130,15 +141,26 @@ impl Video {
         let cw = 520.0f32.min(pic.w - 32.0);
         let x = pic.x + (pic.w - cw) / 2.0;
         let recent = self.recent.len().min(6);
-        let tall = 220.0 + if recent > 0 { 44.0 + recent as f32 * ROW_H } else { 0.0 };
+        let tall = 220.0
+            + if recent > 0 {
+                44.0 + recent as f32 * ROW_H
+            } else {
+                0.0
+            };
         let mut y = pic.y + ((pic.h - tall) * 0.42).max(16.0);
         let icon = Rect::new(x, y, cw, 52.0);
-        let big = ui.r.text_style(crow_theme::FONT_ICONS, 44.0, WEIGHT_NORMAL, Align::Center);
+        let big =
+            ui.r.text_style(crow_theme::FONT_ICONS, 44.0, WEIGHT_NORMAL, Align::Center);
         if let Ok(s) = big {
             ui.text("\u{E714}", &s, icon, ACCENT);
         }
         y += 62.0;
-        ui.text("Open a file", &self.looks.big, Rect::new(x, y, cw, 42.0), TEXT);
+        ui.text(
+            "Open a file",
+            &self.looks.big,
+            Rect::new(x, y, cw, 42.0),
+            TEXT,
+        );
         y += 44.0;
         ui.text(
             "or drop films and folders here",
@@ -152,7 +174,10 @@ impl Video {
             ("Open a folder", OPEN_FOLDER, Kind::Normal),
             ("Network stream", OPEN_URL, Kind::Normal),
         ];
-        let widths: Vec<f32> = buttons.iter().map(|b| ui.button_w(b.0).max(110.0)).collect();
+        let widths: Vec<f32> = buttons
+            .iter()
+            .map(|b| ui.button_w(b.0).max(110.0))
+            .collect();
         let all: f32 = widths.iter().sum::<f32>() + 10.0 * 2.0;
         let mut bx = x + (cw - all) / 2.0;
         for ((label, id, kind), bw) in buttons.iter().zip(widths) {
@@ -163,18 +188,32 @@ impl Video {
         if recent == 0 {
             return;
         }
-        ui.text("Opened lately", &st.strong, Rect::new(x, y, cw, 22.0), MUTED);
+        ui.text(
+            "Opened lately",
+            &st.strong,
+            Rect::new(x, y, cw, 22.0),
+            MUTED,
+        );
         y += 30.0;
         for i in 0..recent {
             let f = self.recent[i].clone();
             let r = Rect::new(x - 8.0, y, cw + 16.0, ROW_H - 2.0);
             let id = (RECENT, i);
             ui.plate(r, 8.0, id, Kind::Flat(false));
-            let glyph = if playlist::is_url(&f) { '\u{E774}' } else { '\u{E8A5}' };
+            let glyph = if playlist::is_url(&f) {
+                '\u{E774}'
+            } else {
+                '\u{E8A5}'
+            };
             ui.glyph(glyph, &st.glyph, Rect::new(x, y, 24.0, ROW_H - 2.0), MUTED);
             let name = playlist::name(&f);
             let nw = (ui.width(&name, &st.body) + 12.0).min(cw * 0.6);
-            ui.text(&name, &st.body, Rect::new(x + 32.0, y + 6.0, nw, 20.0), TEXT);
+            ui.text(
+                &name,
+                &st.body,
+                Rect::new(x + 32.0, y + 6.0, nw, 20.0),
+                TEXT,
+            );
             let place = Path::new(&f)
                 .parent()
                 .map(|p| p.to_string_lossy().into_owned())
@@ -202,14 +241,24 @@ impl Video {
         ui.c.fill_round_rect(r, 14.0, Color::rgba(38, 38, 44, 1.0));
         ui.c.stroke_round_rect(r.inset(0.5, 0.5), 13.5, BORDER, 1.0);
         let x = r.x + 24.0;
-        ui.glyph('\u{E7BA}', &st.glyph, Rect::new(x, r.y + 20.0, 20.0, 24.0), AMBER);
+        ui.glyph(
+            '\u{E7BA}',
+            &st.glyph,
+            Rect::new(x, r.y + 20.0, 20.0, 24.0),
+            AMBER,
+        );
         ui.text(
             "This can't be played",
             &st.heading,
             Rect::new(x + 28.0, r.y + 18.0, cw - 76.0, 28.0),
             TEXT,
         );
-        ui.text(e, &st.wrap, Rect::new(x, r.y + 54.0, cw - 48.0, bh + 4.0), MUTED);
+        ui.text(
+            e,
+            &st.wrap,
+            Rect::new(x, r.y + 54.0, cw - 48.0, bh + 4.0),
+            MUTED,
+        );
         let bw = 96.0;
         let b = Rect::new(r.right() - 20.0 - bw, r.bottom() - 54.0, bw, 34.0);
         ui.button(b, "OK", ERROR_OK, Kind::Primary);
@@ -243,9 +292,17 @@ impl Video {
             field.draw(ui, f, URL_FIELD, true, "https://");
         }
         let mut right = r.right() - 20.0;
-        for (label, id, kind) in [("Play", URL_PLAY, Kind::Primary), ("Cancel", URL_CANCEL, Kind::Normal)] {
+        for (label, id, kind) in [
+            ("Play", URL_PLAY, Kind::Primary),
+            ("Cancel", URL_CANCEL, Kind::Normal),
+        ] {
             let bw = ui.button_w(label).max(90.0);
-            ui.button(Rect::new(right - bw, r.bottom() - 54.0, bw, 34.0), label, id, kind);
+            ui.button(
+                Rect::new(right - bw, r.bottom() - 54.0, bw, 34.0),
+                label,
+                id,
+                kind,
+            );
             right -= bw + 8.0;
         }
     }
@@ -268,7 +325,12 @@ impl Video {
         let st = ui.st;
         let full = self.full.is_some() && self.controls_seen();
         if full {
-            ui.c.fill_round_rect_vgradient(area, 0.0, Color::rgba(0, 0, 0, 0.6), Color::rgba(0, 0, 0, 0.0));
+            ui.c.fill_round_rect_vgradient(
+                area,
+                0.0,
+                Color::rgba(0, 0, 0, 0.6),
+                Color::rgba(0, 0, 0, 0.0),
+            );
         }
         let x = area.x + 24.0;
         let mut y = area.y + 18.0;
@@ -297,7 +359,12 @@ impl Video {
             let r = Rect::new(x, y, bw + 42.0, 40.0);
             ui.c.fill_round_rect(r, 10.0, Color::rgba(32, 32, 38, 0.92));
             ui.c.stroke_round_rect(r.inset(0.5, 0.5), 9.5, BORDER, 1.0);
-            ui.button(Rect::new(r.x + 3.0, r.y + 3.0, bw, 34.0), &label, RESUME, Kind::Primary);
+            ui.button(
+                Rect::new(r.x + 3.0, r.y + 3.0, bw, 34.0),
+                &label,
+                RESUME,
+                Kind::Primary,
+            );
             ui.icon(
                 Rect::new(r.right() - 37.0, r.y + 4.0, 34.0, 32.0),
                 '\u{E711}',
@@ -311,7 +378,12 @@ impl Video {
         let st = ui.st;
         let bar = Rect::new(area.x, area.bottom() - BAR_H, area.w, BAR_H);
         let shade = Rect::new(area.x, bar.y - 64.0, area.w, area.bottom() - bar.y + 64.0);
-        ui.c.fill_round_rect_vgradient(shade, 0.0, Color::rgba(0, 0, 0, 0.0), Color::rgba(0, 0, 0, 0.78));
+        ui.c.fill_round_rect_vgradient(
+            shade,
+            0.0,
+            Color::rgba(0, 0, 0, 0.0),
+            Color::rgba(0, 0, 0, 0.78),
+        );
         let (at, long) = self.time();
         let at = match (self.drag, self.hover_seek) {
             (Some(Drag::Seek), Some(p)) => f64::from(p) * long,
@@ -361,10 +433,21 @@ impl Video {
             if *rx < begin {
                 return;
             }
-            ui.icon(Rect::new(*rx, mid - 16.0, 34.0, 32.0), glyph, id, Kind::Flat(on));
+            ui.icon(
+                Rect::new(*rx, mid - 16.0, 34.0, 32.0),
+                glyph,
+                id,
+                Kind::Flat(on),
+            );
         };
         icon(ui, '\u{E712}', MORE, false, &mut rx);
-        icon(ui, if full { '\u{E73F}' } else { '\u{E740}' }, FULL, full, &mut rx);
+        icon(
+            ui,
+            if full { '\u{E73F}' } else { '\u{E740}' },
+            FULL,
+            full,
+            &mut rx,
+        );
         icon(ui, '\u{E8FD}', LIST, self.panel == Panel::List, &mut rx);
         // The volume, to 200 %.
         let vw = 110.0;
@@ -372,12 +455,23 @@ impl Video {
         if rx > begin {
             let v = Rect::new(rx, mid - 8.0, vw, 16.0);
             self.volume_r = v;
-            let vol = if self.settings.muted { 0.0 } else { self.settings.volume / 2.0 };
+            let vol = if self.settings.muted {
+                0.0
+            } else {
+                self.settings.volume / 2.0
+            };
             ui.c.fill_round_rect(Rect::new(v.x, mid - 2.0, v.w, 4.0), 2.0, white(0.22));
             let part = (v.w * vol).max(4.0);
-            let fill = if self.settings.volume > 1.0 { AMBER } else { ACCENT };
+            let fill = if self.settings.volume > 1.0 {
+                AMBER
+            } else {
+                ACCENT
+            };
             ui.c.fill_round_rect(Rect::new(v.x, mid - 2.0, part, 4.0), 2.0, fill);
-            ui.c.fill_rect(Rect::new(v.x + v.w / 2.0 - 0.5, mid - 5.0, 1.0, 10.0), white(0.45));
+            ui.c.fill_rect(
+                Rect::new(v.x + v.w / 2.0 - 0.5, mid - 5.0, 1.0, 10.0),
+                white(0.45),
+            );
             let k = if ui.hot(VOLUME) { 7.0 } else { 5.5 };
             ui.c.fill_ellipse(v.x + v.w * vol, mid, k, k, TEXT);
             ui.hit(Rect::new(v.x - 8.0, v.y - 8.0, v.w + 16.0, 32.0), VOLUME);
@@ -391,13 +485,23 @@ impl Video {
         };
         icon(ui, glyph, MUTE, self.settings.muted, &mut rx);
         icon(ui, '\u{E8D6}', AUDIO, false, &mut rx);
-        icon(ui, '\u{E7F0}', SUBS, self.sub_choice != SubChoice::Off, &mut rx);
+        icon(
+            ui,
+            '\u{E7F0}',
+            SUBS,
+            self.sub_choice != SubChoice::Off,
+            &mut rx,
+        );
         let label = format!("{}\u{D7}", trim(self.speed));
         let sw = 52.0;
         if rx - sw - 6.0 > begin {
             let r = Rect::new(rx - sw - 4.0, mid - 15.0, sw, 30.0);
             ui.plate(r, 8.0, SPEED, Kind::Flat(false));
-            let color = if (self.speed - 1.0).abs() > 1e-6 { ACCENT } else { MUTED };
+            let color = if (self.speed - 1.0).abs() > 1e-6 {
+                ACCENT
+            } else {
+                MUTED
+            };
             ui.text(&label, &st.small_c, r, color);
             rx = r.x;
         }
@@ -406,14 +510,23 @@ impl Video {
             && rx - begin > 80.0
         {
             let name = playlist::name(url);
-            ui.text(&name, &st.body, Rect::new(begin + 8.0, mid - 10.0, rx - begin - 16.0, 20.0), MUTED);
+            ui.text(
+                &name,
+                &st.body,
+                Rect::new(begin + 8.0, mid - 10.0, rx - begin - 16.0, 20.0),
+                MUTED,
+            );
         }
         self.draw_preview(ui, seek, long);
     }
 
     fn draw_seek(&mut self, ui: &mut Ui<'_, '_>, r: Rect, at: f64, long: f64) {
         self.seek_r = r;
-        let part = if long > 0.0 { (at / long).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let part = if long > 0.0 {
+            (at / long).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
         let hot = long > 0.0 && (ui.hot(SEEK) || self.drag == Some(Drag::Seek));
         let h = if hot { 6.0 } else { 4.0 };
         let line = Rect::new(r.x, r.y + (r.h - h) / 2.0, r.w, h);
@@ -476,7 +589,12 @@ impl Video {
             info::clock(at)
         };
         let st = ui.st;
-        ui.text(&label, &st.small_c, Rect::new(x, card.bottom() - 26.0, w, 22.0), TEXT);
+        ui.text(
+            &label,
+            &st.small_c,
+            Rect::new(x, card.bottom() - 26.0, w, 22.0),
+            TEXT,
+        );
     }
 
     /// The big round button, with light on its upper half, as Player's.
@@ -509,8 +627,18 @@ impl Video {
             Panel::Adjust => "Colors and sound",
             Panel::None => "",
         };
-        ui.text(title, &st.heading, Rect::new(r.x + 16.0, r.y + 10.0, r.w - 60.0, 28.0), TEXT);
-        ui.icon(Rect::new(r.right() - 42.0, r.y + 8.0, 34.0, 32.0), '\u{E711}', CLOSE_PANEL, Kind::Flat(false));
+        ui.text(
+            title,
+            &st.heading,
+            Rect::new(r.x + 16.0, r.y + 10.0, r.w - 60.0, 28.0),
+            TEXT,
+        );
+        ui.icon(
+            Rect::new(r.right() - 42.0, r.y + 8.0, 34.0, 32.0),
+            '\u{E711}',
+            CLOSE_PANEL,
+            Kind::Flat(false),
+        );
         let body = Rect::new(r.x, r.y + 48.0, r.w, r.h - 56.0);
         match self.panel {
             Panel::List => self.draw_list(ui, body),
@@ -528,7 +656,12 @@ impl Video {
             _ => '\u{E8EE}',
         };
         let on = self.settings.repeat != Repeat::Off;
-        ui.icon(Rect::new(body.x + 12.0, body.y, 34.0, 32.0), repeat, REPEAT, Kind::Flat(on));
+        ui.icon(
+            Rect::new(body.x + 12.0, body.y, 34.0, 32.0),
+            repeat,
+            REPEAT,
+            Kind::Flat(on),
+        );
         ui.icon(
             Rect::new(body.x + 50.0, body.y, 34.0, 32.0),
             '\u{E8B1}',
@@ -540,7 +673,12 @@ impl Video {
             1 => "1 film".to_string(),
             n => format!("{n} films"),
         };
-        ui.text(&count, &st.small_r, Rect::new(body.x, body.y + 6.0, body.w - 16.0, 20.0), MUTED);
+        ui.text(
+            &count,
+            &st.small_r,
+            Rect::new(body.x, body.y + 6.0, body.w - 16.0, 20.0),
+            MUTED,
+        );
         let list = Rect::new(body.x + 6.0, body.y + 40.0, body.w - 12.0, body.h - 40.0);
         let most = (n as f32 * ROW_H - list.h).max(0.0);
         self.scroll = self.scroll.min(most);
@@ -560,10 +698,20 @@ impl Video {
                 }
                 ui.plate(r, 8.0, (ROW, i), Kind::Flat(false));
                 let num = format!("{}", i + 1);
-                ui.text(&num, &st.small_r, Rect::new(r.x, y + 8.0, 28.0, 18.0), FAINT);
+                ui.text(
+                    &num,
+                    &st.small_r,
+                    Rect::new(r.x, y + 8.0, 28.0, 18.0),
+                    FAINT,
+                );
                 let color = if current { TEXT } else { MUTED };
                 let name = playlist::name(f);
-                ui.text(&name, &st.body, Rect::new(r.x + 38.0, y + 7.0, r.w - 46.0, 20.0), color);
+                ui.text(
+                    &name,
+                    &st.body,
+                    Rect::new(r.x + 38.0, y + 7.0, r.w - 46.0, 20.0),
+                    color,
+                );
             }
         });
         if most > 0.0 {
@@ -574,11 +722,21 @@ impl Video {
     fn draw_info(&mut self, ui: &mut Ui<'_, '_>, body: Rect) {
         let st = ui.st;
         let Some(o) = self.opened.clone() else {
-            ui.text("Nothing is open.", &st.body, Rect::new(body.x + 16.0, body.y, body.w - 32.0, 22.0), MUTED);
+            ui.text(
+                "Nothing is open.",
+                &st.body,
+                Rect::new(body.x + 16.0, body.y, body.w - 32.0, 22.0),
+                MUTED,
+            );
             return;
         };
         let bw = ui.button_w("Copy");
-        ui.button(Rect::new(body.x + 16.0, body.y, bw, 30.0), "Copy", COPY_INFO, Kind::Normal);
+        ui.button(
+            Rect::new(body.x + 16.0, body.y, bw, 30.0),
+            "Copy",
+            COPY_INFO,
+            Kind::Normal,
+        );
         let sections = info::sections(&o, &self.playing_rows());
         let area = Rect::new(body.x + 16.0, body.y + 42.0, body.w - 28.0, body.h - 42.0);
         let rows: usize = sections.iter().map(|s| s.1.len() + 2).sum();
@@ -594,7 +752,12 @@ impl Video {
                 y += 24.0;
                 for (k, v) in rows {
                     ui.text(k, &st.small, Rect::new(area.x, y, kw, 20.0), MUTED);
-                    ui.text(v, &st.small, Rect::new(area.x + kw, y, area.w - kw - 12.0, 20.0), TEXT);
+                    ui.text(
+                        v,
+                        &st.small,
+                        Rect::new(area.x + kw, y, area.w - kw - 12.0, 20.0),
+                        TEXT,
+                    );
                     y += 22.0;
                 }
                 y += 20.0;
@@ -615,9 +778,21 @@ impl Video {
         y += 28.0;
         let l = self.look;
         let rows = [
-            ("Brightness", l.brightness / 2.0, format!("{:.0} %", l.brightness * 100.0)),
-            ("Contrast", l.contrast / 2.0, format!("{:.0} %", l.contrast * 100.0)),
-            ("Saturation", l.saturation / 3.0, format!("{:.0} %", l.saturation * 100.0)),
+            (
+                "Brightness",
+                l.brightness / 2.0,
+                format!("{:.0} %", l.brightness * 100.0),
+            ),
+            (
+                "Contrast",
+                l.contrast / 2.0,
+                format!("{:.0} %", l.contrast * 100.0),
+            ),
+            (
+                "Saturation",
+                l.saturation / 3.0,
+                format!("{:.0} %", l.saturation * 100.0),
+            ),
             ("Gamma", (l.gamma - 0.1) / 2.9, format!("{:.2}", l.gamma)),
         ];
         for (i, (name, part, value)) in rows.into_iter().enumerate() {
@@ -639,13 +814,22 @@ impl Video {
                 px = x;
                 y += 34.0;
             }
-            ui.button(Rect::new(px, y, bw, 28.0), name, (PRESET, i), Kind::Toggle(on));
+            ui.button(
+                Rect::new(px, y, bw, 28.0),
+                name,
+                (PRESET, i),
+                Kind::Toggle(on),
+            );
             px += bw + 6.0;
         }
         y += 40.0;
         let g = self.settings.equalizer.unwrap_or([0.0; 10]);
         for (i, f) in engine::BANDS.iter().enumerate() {
-            let name = if *f >= 1000 { format!("{} kHz", f / 1000) } else { format!("{f} Hz") };
+            let name = if *f >= 1000 {
+                format!("{} kHz", f / 1000)
+            } else {
+                format!("{f} Hz")
+            };
             let value = format!("{:+.0} dB", g[i]);
             let part = g[i] / 40.0 + 0.5;
             self.slider(ui, 4 + i, &name, &value, part, Rect::new(x, y, w, 30.0));
@@ -656,20 +840,48 @@ impl Video {
         let r = Rect::new(x, y, w, 32.0);
         ui.plate(r, 8.0, NORMALIZE, Kind::Flat(on));
         let mark = if on { '\u{E73A}' } else { '\u{E739}' };
-        ui.glyph(mark, &st.glyph, Rect::new(x + 4.0, y, 24.0, 32.0), if on { ACCENT } else { MUTED });
-        ui.text("Even out the loudness", &st.body, Rect::new(x + 34.0, y + 6.0, w - 40.0, 20.0), TEXT);
+        ui.glyph(
+            mark,
+            &st.glyph,
+            Rect::new(x + 4.0, y, 24.0, 32.0),
+            if on { ACCENT } else { MUTED },
+        );
+        ui.text(
+            "Even out the loudness",
+            &st.body,
+            Rect::new(x + 34.0, y + 6.0, w - 40.0, 20.0),
+            TEXT,
+        );
         y += 44.0;
         let bw = ui.button_w("Reset");
         ui.button(Rect::new(x, y, bw, 32.0), "Reset", RESET, Kind::Normal);
     }
 
-    fn slider(&mut self, ui: &mut Ui<'_, '_>, i: usize, name: &str, value: &str, part: f32, r: Rect) {
+    fn slider(
+        &mut self,
+        ui: &mut Ui<'_, '_>,
+        i: usize,
+        name: &str,
+        value: &str,
+        part: f32,
+        r: Rect,
+    ) {
         let st = ui.st;
         let lw = 92.0;
         let vw = 64.0;
         ui.text(name, &st.small, Rect::new(r.x, r.y + 7.0, lw, 20.0), MUTED);
-        ui.text(value, &st.small_r, Rect::new(r.right() - vw, r.y + 7.0, vw, 20.0), TEXT);
-        let t = Rect::new(r.x + lw, r.y + r.h / 2.0 - 2.0, (r.w - lw - vw - 12.0).max(10.0), 4.0);
+        ui.text(
+            value,
+            &st.small_r,
+            Rect::new(r.right() - vw, r.y + 7.0, vw, 20.0),
+            TEXT,
+        );
+        let t = Rect::new(
+            r.x + lw,
+            r.y + r.h / 2.0 - 2.0,
+            (r.w - lw - vw - 12.0).max(10.0),
+            4.0,
+        );
         let part = part.clamp(0.0, 1.0);
         ui.c.fill_round_rect(t, 2.0, white(0.18));
         ui.c.fill_round_rect(Rect::new(t.x, t.y, (t.w * part).max(4.0), 4.0), 2.0, ACCENT);

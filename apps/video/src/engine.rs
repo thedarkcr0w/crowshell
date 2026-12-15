@@ -15,8 +15,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crow_render::ffmpeg::{
-    self, Accel, AudioFilter, Decoder, Frame, Got, HwDevice, Input, Media, Packet, Resampler,
-    Seek, StreamInfo, Subtitle, VideoFilter,
+    self, Accel, AudioFilter, Decoder, Frame, Got, HwDevice, Input, Media, Packet, Resampler, Seek,
+    StreamInfo, Subtitle, VideoFilter,
 };
 use crow_win32::playback::Output;
 use crow_win32::{Win, com};
@@ -143,7 +143,8 @@ impl<T> Queue<T> {
             if q.ended || !wanted(&item) {
                 return Err(item);
             }
-            let full = q.items.len() >= self.most || (q.bytes + size > self.bytes && !q.items.is_empty());
+            let full =
+                q.items.len() >= self.most || (q.bytes + size > self.bytes && !q.items.is_empty());
             if !full {
                 q.items.push_back((item, size));
                 q.bytes += size;
@@ -620,11 +621,7 @@ impl Engine {
                 s.screen.wake();
             })
             .ok();
-        Self {
-            tx,
-            shared,
-            reader,
-        }
+        Self { tx, shared, reader }
     }
 
     fn tell(&self, c: Cmd) {
@@ -669,7 +666,9 @@ impl Engine {
     }
 
     pub fn set_volume(&self, v: f32, muted: bool) {
-        self.shared.volume.store(v.clamp(0.0, 2.0).to_bits(), Relaxed);
+        self.shared
+            .volume
+            .store(v.clamp(0.0, 2.0).to_bits(), Relaxed);
         self.shared.muted.store(muted, Relaxed);
     }
 
@@ -949,7 +948,11 @@ impl Reader<'_> {
         loop {
             // What was asked; of several seeks, the last.
             let waiting = self.ended && self.pending.is_none();
-            let mut next = if waiting { rx.recv().ok() } else { rx.try_recv().ok() };
+            let mut next = if waiting {
+                rx.recv().ok()
+            } else {
+                rx.try_recv().ok()
+            };
             if waiting && next.is_none() {
                 return;
             }
@@ -961,7 +964,7 @@ impl Reader<'_> {
                     Cmd::Seek(at, exact, n) => seek = Some((at, exact, n)),
                     Cmd::Audio(a) => again |= self.choose_audio(a),
                     Cmd::Subtitle(t) => again |= self.choose_subtitle(t),
-                    Cmd::Software => again |= self.to_software(),
+                    Cmd::Software => again |= self.decode_in_memory(),
                 }
                 next = rx.try_recv().ok();
             }
@@ -987,9 +990,7 @@ impl Reader<'_> {
         if a == self.audio {
             return false;
         }
-        let d = a.and_then(|i| {
-            Decoder::open(&self.input, i, Accel::Software { threads: 1 }).ok()
-        });
+        let d = a.and_then(|i| Decoder::open(&self.input, i, Accel::Software { threads: 1 }).ok());
         if a.is_some() && d.is_none() {
             return false;
         }
@@ -1004,16 +1005,15 @@ impl Reader<'_> {
         if t == self.subtitle {
             return false;
         }
-        self.sdec = t.and_then(|i| {
-            Decoder::open(&self.input, i, Accel::Software { threads: 1 }).ok()
-        });
+        self.sdec =
+            t.and_then(|i| Decoder::open(&self.input, i, Accel::Software { threads: 1 }).ok());
         self.subtitle = t.filter(|_| self.sdec.is_some());
         self.keep();
         self.s.forget_subtitles();
         true
     }
 
-    fn to_software(&mut self) -> bool {
+    fn decode_in_memory(&mut self) -> bool {
         if self.software {
             return false;
         }
@@ -1184,9 +1184,9 @@ fn pictures(s: &Shared, mut dec: Decoder, t: Times, tx: &Sender<Cmd>) {
         }
         if !p.drain(&mut dec) {
             let serial = p.serial;
-            let _ = s
-                .pictures
-                .push(Pic::End(serial), 0, |x| x.serial() >= s.serial.load(Relaxed));
+            let _ = s.pictures.push(Pic::End(serial), 0, |x| {
+                x.serial() >= s.serial.load(Relaxed)
+            });
             s.screen.wake();
         }
     }
@@ -1249,7 +1249,9 @@ impl Decoding<'_> {
                     let _ = f.push(&mut out);
                     let tb = f.time_base();
                     loop {
-                        let Ok(mut g) = Frame::new() else { return false };
+                        let Ok(mut g) = Frame::new() else {
+                            return false;
+                        };
                         if !matches!(f.pull(&mut g), Ok(true)) {
                             break;
                         }
@@ -1260,7 +1262,14 @@ impl Decoding<'_> {
                     continue;
                 }
             }
-            if !give(self.s, out, self.t.tb, self.t.start, self.t.frame, self.serial) {
+            if !give(
+                self.s,
+                out,
+                self.t.tb,
+                self.t.start,
+                self.t.frame,
+                self.serial,
+            ) {
                 return true;
             }
         }
@@ -1408,7 +1417,11 @@ impl Sounding<'_> {
         let n = o.room().unwrap_or(0).min(self.ready.len() / 2);
         if n > 0 {
             let mut block: Vec<f32> = self.ready.drain(..n * 2).collect();
-            let v = if s.muted.load(Relaxed) { 0.0 } else { s.volume() };
+            let v = if s.muted.load(Relaxed) {
+                0.0
+            } else {
+                s.volume()
+            };
             // Quiet numbers sound louder than they are.
             let to = v * v;
             let from = self.volume_now;
@@ -1425,7 +1438,9 @@ impl Sounding<'_> {
                 return;
             }
             let speed = s.clock.speed();
-            self.given_end = self.given_end.map(|g| g + n as f64 * speed / f64::from(RATE));
+            self.given_end = self
+                .given_end
+                .map(|g| g + n as f64 * speed / f64::from(RATE));
             let _ = o.resume();
         }
         self.clock();
@@ -1498,11 +1513,19 @@ impl Sounding<'_> {
         let rate = self.frame.sample_rate().max(1);
         let long = self.frame.samples() as f64 / f64::from(rate);
         let (n, target, exact) = self.s.target();
-        let target = if n == self.serial && exact { target } else { f64::MIN };
+        let target = if n == self.serial && exact {
+            target
+        } else {
+            f64::MIN
+        };
         if pts + long <= target {
             return;
         }
-        if self.resampler.as_ref().is_none_or(|r| !r.fits(&self.frame, RATE)) {
+        if self
+            .resampler
+            .as_ref()
+            .is_none_or(|r| !r.fits(&self.frame, RATE))
+        {
             self.resampler = Resampler::new(&self.frame, RATE).ok();
         }
         let Some(r) = &mut self.resampler else { return };
@@ -1645,7 +1668,14 @@ mod tests {
             sound: Sound::default(),
             paused: true,
         };
-        let e = Engine::open(&film.to_string_lossy(), wish, None, 0, signal.clone(), || None);
+        let e = Engine::open(
+            &film.to_string_lossy(),
+            wish,
+            None,
+            0,
+            signal.clone(),
+            || None,
+        );
         let first = first_picture(&e, &signal).expect("a picture");
         assert!(first.abs() < 0.05, "{first}");
         let o = e.shared.opened().unwrap();
@@ -1659,7 +1689,10 @@ mod tests {
         // The subtitles read from there.
         std::thread::sleep(Duration::from_millis(300));
         let (_, subs) = e.shared.take_subtitles();
-        assert!(subs.iter().any(|s| s.parts == [ffmpeg::SubPart::Text("There".into())]));
+        assert!(
+            subs.iter()
+                .any(|s| s.parts == [ffmpeg::SubPart::Text("There".into())])
+        );
         drop(e);
         let _ = std::fs::remove_dir_all(&dir);
     }

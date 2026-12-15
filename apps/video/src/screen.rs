@@ -258,10 +258,12 @@ fn run(win: Win, state: &State) {
             let running = e.clock.running() && !paused;
             let mut took = 0;
             loop {
-                let front = e.pictures.front(|p| p.map(|p| match p {
-                    Pic::Frame(f) => (f.serial, Some(f.pts)),
-                    Pic::End(s) => (*s, None),
-                }));
+                let front = e.pictures.front(|p| {
+                    p.map(|p| match p {
+                        Pic::Frame(f) => (f.serial, Some(f.pts)),
+                        Pic::End(s) => (*s, None),
+                    })
+                });
                 let Some((s, pts)) = front else { break };
                 if s < serial {
                     e.pictures.try_pop();
@@ -292,7 +294,15 @@ fn run(win: Win, state: &State) {
                     ended = None;
                     if !e.clock.running() {
                         // Held where the seek went; the sound starts it from here.
-                        e.clock.set(p.pts - if e.audible.load(Relaxed) { e.audio_delay() } else { 0.0 }, false);
+                        e.clock.set(
+                            p.pts
+                                - if e.audible.load(Relaxed) {
+                                    e.audio_delay()
+                                } else {
+                                    0.0
+                                },
+                            false,
+                        );
                     }
                     if !e.audible.load(Relaxed) && !paused {
                         e.clock.set(p.pts, true);
@@ -314,19 +324,26 @@ fn run(win: Win, state: &State) {
             // The end: the last picture's time has come, and the sound's.
             let pictures_done = e.opened().is_some_and(|o| o.video.is_none())
                 || video_done == Some(serial)
-                    && current.as_ref().is_none_or(|c| c.pts + c.duration <= now + EARLY);
-            let sound_done = !e.audible.load(Relaxed)
-                || e.audio_done.load(Relaxed);
-            if e.opened().is_some() && pictures_done && sound_done && ended != Some(serial) && !paused {
+                    && current
+                        .as_ref()
+                        .is_none_or(|c| c.pts + c.duration <= now + EARLY);
+            let sound_done = !e.audible.load(Relaxed) || e.audio_done.load(Relaxed);
+            if e.opened().is_some()
+                && pictures_done
+                && sound_done
+                && ended != Some(serial)
+                && !paused
+            {
                 ended = Some(serial);
                 e.ended();
             }
-            if video_done == Some(serial) && !paused && wait.is_none() {
-                if let Some(c) = &current
-                    && c.pts + c.duration > now
-                {
-                    wait = Some(c.pts + c.duration - now);
-                }
+            if video_done == Some(serial)
+                && !paused
+                && wait.is_none()
+                && let Some(c) = &current
+                && c.pts + c.duration > now
+            {
+                wait = Some(c.pts + c.duration - now);
             }
             // A film without sound runs on the PC's clock from the first picture.
             if !e.audible.load(Relaxed) && !paused && !e.clock.running() && current.is_some() {
@@ -400,8 +417,10 @@ fn run(win: Win, state: &State) {
                 let mut shown = lock(&state.shown);
                 *shown = Shown {
                     pts: Some(c.pts),
-                    hdr: c.frame.colors().transfer == crow_render::ffmpeg::color::AVCOL_TRC_SMPTE2084
-                        || c.frame.colors().transfer == crow_render::ffmpeg::color::AVCOL_TRC_ARIB_STD_B67,
+                    hdr: c.frame.colors().transfer
+                        == crow_render::ffmpeg::color::AVCOL_TRC_SMPTE2084
+                        || c.frame.colors().transfer
+                            == crow_render::ffmpeg::color::AVCOL_TRC_ARIB_STD_B67,
                 };
             }
             let layers: Vec<Layer> = {

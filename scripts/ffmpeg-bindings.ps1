@@ -131,4 +131,6 @@ use super::dll::functions;
 $whole = ($top + $text) -replace "`r`n", "`n"
 [IO.File]::WriteAllText($out, $whole, (New-Object Text.UTF8Encoding $false))
 Remove-Item $raw
+# As `cargo fmt` keeps it.
+rustfmt --edition 2024 $out
 Write-Host "wrote $out"

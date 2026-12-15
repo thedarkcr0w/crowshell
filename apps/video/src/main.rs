@@ -53,9 +53,11 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use crow_render::video::{Layer, Look};
-use crow_render::{Align, Backend, Color, Image, Rect, Renderer, TextStyle, WEIGHT_NORMAL, WEIGHT_SEMIBOLD};
 use crow_render::ffmpeg::{Media, Subtitle};
+use crow_render::video::{Layer, Look};
+use crow_render::{
+    Align, Backend, Color, Image, Rect, Renderer, TextStyle, WEIGHT_NORMAL, WEIGHT_SEMIBOLD,
+};
 use crow_ui::app::field::Field;
 use crow_ui::app::{self, App, Button, Cx, Ev, Id};
 use crow_ui::menu::Entry;
@@ -200,12 +202,27 @@ const SPEEDS: [f64; 15] = [
 /// The equalizer's presets.
 const PRESETS: [(&str, [f32; 10]); 7] = [
     ("Flat", [0.0; 10]),
-    ("Bass boost", [6.0, 5.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
-    ("Treble boost", [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 4.0, 5.0, 6.0]),
-    ("Voices", [-2.0, -1.0, 0.0, 2.0, 4.0, 4.0, 3.0, 1.0, 0.0, -1.0]),
-    ("Rock", [5.0, 4.0, 2.0, -1.0, -2.0, -1.0, 2.0, 3.0, 4.0, 5.0]),
+    (
+        "Bass boost",
+        [6.0, 5.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    ),
+    (
+        "Treble boost",
+        [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 4.0, 5.0, 6.0],
+    ),
+    (
+        "Voices",
+        [-2.0, -1.0, 0.0, 2.0, 4.0, 4.0, 3.0, 1.0, 0.0, -1.0],
+    ),
+    (
+        "Rock",
+        [5.0, 4.0, 2.0, -1.0, -2.0, -1.0, 2.0, 3.0, 4.0, 5.0],
+    ),
     ("Pop", [-1.0, 1.0, 3.0, 4.0, 3.0, 0.0, -1.0, -1.0, 0.0, 1.0]),
-    ("Classical", [4.0, 3.0, 2.0, 1.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0]),
+    (
+        "Classical",
+        [4.0, 3.0, 2.0, 1.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0],
+    ),
 ];
 
 const THUMB_PREV: u32 = 1;
@@ -263,11 +280,21 @@ struct Looks {
 impl Looks {
     fn new(r: &Renderer) -> crow_render::Result<Self> {
         Ok(Self {
-            big: r.text_style(crow_theme::FONT_DISPLAY, 30.0, WEIGHT_SEMIBOLD, Align::Center)?,
+            big: r.text_style(
+                crow_theme::FONT_DISPLAY,
+                30.0,
+                WEIGHT_SEMIBOLD,
+                Align::Center,
+            )?,
             time: r.text_style(crow_theme::FONT, 12.0, WEIGHT_NORMAL, Align::Leading)?,
             time_r: r.text_style(crow_theme::FONT, 12.0, WEIGHT_NORMAL, Align::Trailing)?,
             play: r.text_style(crow_theme::FONT_ICONS, 20.0, WEIGHT_NORMAL, Align::Center)?,
-            osd: r.text_style(crow_theme::FONT_DISPLAY, 20.0, WEIGHT_SEMIBOLD, Align::Leading)?,
+            osd: r.text_style(
+                crow_theme::FONT_DISPLAY,
+                20.0,
+                WEIGHT_SEMIBOLD,
+                Align::Leading,
+            )?,
         })
     }
 }
@@ -433,7 +460,11 @@ impl Video {
             hardware: self.settings.hardware,
             deinterlace: self.settings.deinterlace,
             speed: self.speed,
-            volume: if self.silent { 0.0 } else { self.settings.volume },
+            volume: if self.silent {
+                0.0
+            } else {
+                self.settings.volume
+            },
             muted: self.settings.muted,
             sound: self.sound(),
             paused: false,
@@ -500,7 +531,9 @@ impl Video {
             self.recent = store::recent();
             let tx = self.news.0.clone();
             let u = url.clone();
-            cx.work(&tx, move || Some(News::Beside(u.clone(), playlist::subtitles_beside(&u))));
+            cx.work(&tx, move || {
+                Some(News::Beside(u.clone(), playlist::subtitles_beside(&u)))
+            });
         }
         if let Some(w) = self.win {
             self.previews = Some(previews::Previews::new(&url, w, M_PREVIEW));
@@ -571,7 +604,11 @@ impl Video {
     fn seek(&mut self, to: f64, exact: bool) {
         let Some(e) = &self.engine else { return };
         let long = self.time().1;
-        let to = if long > 0.0 { to.clamp(0.0, long) } else { to.max(0.0) };
+        let to = if long > 0.0 {
+            to.clamp(0.0, long)
+        } else {
+            to.max(0.0)
+        };
         e.seek(to, exact);
         self.stepped = false;
         if let Some(t) = &self.transport {
@@ -587,10 +624,14 @@ impl Video {
     }
 
     fn next(&mut self, by_itself: bool, cx: &Cx<'_>) {
-        match self.list.next(self.settings.repeat, self.settings.shuffle, by_itself) {
+        match self
+            .list
+            .next(self.settings.repeat, self.settings.shuffle, by_itself)
+        {
             Some(i) => self.play(i, Some(0.0), cx),
             None if by_itself => {
-                self.positions.note(&self.list.current().unwrap_or_default().to_string(), 0.0, 0.0);
+                let done = self.list.current().unwrap_or_default().to_string();
+                self.positions.note(&done, 0.0, 0.0);
                 self.stop(cx)
             }
             None => {}
@@ -603,7 +644,10 @@ impl Video {
             self.seek(0.0, true);
             return;
         }
-        if let Some(i) = self.list.previous(self.settings.repeat, self.settings.shuffle) {
+        if let Some(i) = self
+            .list
+            .previous(self.settings.repeat, self.settings.shuffle)
+        {
             self.play(i, Some(0.0), cx);
         }
     }
@@ -637,12 +681,19 @@ impl Video {
         self.settings.volume = (v * 100.0).round().clamp(0.0, 200.0) / 100.0;
         self.settings.muted = false;
         self.apply_volume();
-        self.say(&format!("Volume {} %", (self.settings.volume * 100.0).round()), cx);
+        self.say(
+            &format!("Volume {} %", (self.settings.volume * 100.0).round()),
+            cx,
+        );
     }
 
     fn apply_volume(&self) {
         if let Some(e) = &self.engine {
-            let v = if self.silent { 0.0 } else { self.settings.volume };
+            let v = if self.silent {
+                0.0
+            } else {
+                self.settings.volume
+            };
             e.set_volume(v, self.settings.muted);
         }
     }
@@ -650,7 +701,14 @@ impl Video {
     fn mute(&mut self, cx: &Cx<'_>) {
         self.settings.muted = !self.settings.muted;
         self.apply_volume();
-        self.say(if self.settings.muted { "Muted" } else { "Sound on" }, cx);
+        self.say(
+            if self.settings.muted {
+                "Muted"
+            } else {
+                "Sound on"
+            },
+            cx,
+        );
     }
 
     fn set_speed(&mut self, s: f64, cx: &Cx<'_>) {
@@ -686,7 +744,10 @@ impl Video {
 
     fn set_sub_delay(&mut self, by: f64, cx: &Cx<'_>) {
         self.sub_delay = ((self.sub_delay + by) * 1000.0).round() / 1000.0;
-        self.say(&format!("Subtitle delay {} ms", (self.sub_delay * 1000.0).round()), cx);
+        self.say(
+            &format!("Subtitle delay {} ms", (self.sub_delay * 1000.0).round()),
+            cx,
+        );
     }
 
     fn set_audio_delay(&mut self, by: f64, cx: &Cx<'_>) {
@@ -694,7 +755,10 @@ impl Video {
         if let Some(e) = &self.engine {
             e.set_audio_delay(self.audio_delay);
         }
-        self.say(&format!("Audio delay {} ms", (self.audio_delay * 1000.0).round()), cx);
+        self.say(
+            &format!("Audio delay {} ms", (self.audio_delay * 1000.0).round()),
+            cx,
+        );
     }
 
     fn tracks(&self, m: Media) -> Vec<usize> {
@@ -722,7 +786,9 @@ impl Video {
     fn cycle_audio(&mut self, cx: &Cx<'_>) {
         let all = self.tracks(Media::Audio);
         let now = self.opened.as_ref().and_then(|o| o.audio);
-        let i = now.and_then(|n| all.iter().position(|&a| a == n)).map_or(0, |i| i + 1);
+        let i = now
+            .and_then(|n| all.iter().position(|&a| a == n))
+            .map_or(0, |i| i + 1);
         if let Some(&t) = all.get(i % all.len().max(1)) {
             self.choose_audio(t, cx);
         }
@@ -739,7 +805,11 @@ impl Video {
         let word = match &c {
             SubChoice::Off => "Subtitles off".to_string(),
             SubChoice::Track(t) => {
-                let n = self.opened.as_ref().and_then(|o| o.stream(Some(*t))).map(|s| s.name());
+                let n = self
+                    .opened
+                    .as_ref()
+                    .and_then(|o| o.stream(Some(*t)))
+                    .map(|s| s.name());
                 format!("Subtitles: {}", n.unwrap_or_default())
             }
             SubChoice::File(p) => format!("Subtitles: {}", playlist::name(&p.to_string_lossy())),
@@ -760,7 +830,10 @@ impl Video {
             .collect();
         all.extend(self.beside.iter().cloned().map(SubChoice::File));
         all.push(SubChoice::Off);
-        let i = all.iter().position(|c| *c == self.sub_choice).map_or(0, |i| i + 1);
+        let i = all
+            .iter()
+            .position(|c| *c == self.sub_choice)
+            .map_or(0, |i| i + 1);
         let c = all[i % all.len()].clone();
         self.choose_subtitles(c, cx);
     }
@@ -840,7 +913,10 @@ impl Video {
     }
 
     fn cycle_aspect(&mut self, cx: &Cx<'_>) {
-        let i = ASPECTS.iter().position(|a| a.1 == self.view.aspect).map_or(0, |i| i + 1);
+        let i = ASPECTS
+            .iter()
+            .position(|a| a.1 == self.view.aspect)
+            .map_or(0, |i| i + 1);
         let (name, a) = ASPECTS[i % ASPECTS.len()];
         self.view.aspect = a;
         self.apply_view();
@@ -848,7 +924,10 @@ impl Video {
     }
 
     fn cycle_crop(&mut self, cx: &Cx<'_>) {
-        let i = CROPS.iter().position(|c| c.1 == self.view.crop).map_or(0, |i| i + 1);
+        let i = CROPS
+            .iter()
+            .position(|c| c.1 == self.view.crop)
+            .map_or(0, |i| i + 1);
         let (name, c) = CROPS[i % CROPS.len()];
         self.view.crop = c;
         self.apply_view();
@@ -856,11 +935,14 @@ impl Video {
     }
 
     fn cycle_zoom(&mut self, cx: &Cx<'_>) {
-        let i = ZOOMS.iter().position(|z| z.1 == self.view.zoom).map_or(0, |i| i + 1);
+        let i = ZOOMS
+            .iter()
+            .position(|z| z.1 == self.view.zoom)
+            .map_or(0, |i| i + 1);
         let (name, z) = ZOOMS[i % ZOOMS.len()];
         self.view.zoom = z;
         self.apply_view();
-        self.say(&name.to_string(), cx);
+        self.say(name, cx);
     }
 
     fn set_deinterlace(&mut self, d: Deinterlace, cx: &Cx<'_>) {
@@ -937,12 +1019,15 @@ impl Video {
         let name = self
             .list
             .current()
-            .map(|u| playlist::name(u))
+            .map(playlist::name)
             .unwrap_or_else(|| "Video".into());
         let stem = Path::new(&name)
             .file_stem()
             .map_or(name.clone(), |s| s.to_string_lossy().into_owned());
-        let stem: String = stem.chars().filter(|c| !r#"\/:*?"<>|"#.contains(*c)).collect();
+        let stem: String = stem
+            .chars()
+            .filter(|c| !r#"\/:*?"<>|"#.contains(*c))
+            .collect();
         let at = self.time().0;
         cx.work(&self.news.0, move || {
             let r = (|| {
@@ -959,7 +1044,8 @@ impl Video {
                     n += 1;
                 }
                 let r = Renderer::new().map_err(|e| e.message())?;
-                r.save(&px, &path.to_string_lossy()).map_err(|e| e.message())?;
+                r.save(&px, &path.to_string_lossy())
+                    .map_err(|e| e.message())?;
                 Ok(path)
             })();
             Some(News::Saved(r))
@@ -1049,7 +1135,10 @@ impl Video {
                     self.relayer();
                 }
                 News::Saved(r) => match r {
-                    Ok(p) => self.say(&format!("Saved {}", playlist::name(&p.to_string_lossy())), cx),
+                    Ok(p) => self.say(
+                        &format!("Saved {}", playlist::name(&p.to_string_lossy())),
+                        cx,
+                    ),
                     Err(e) => self.say(&format!("Not saved: {e}"), cx),
                 },
             }
@@ -1078,9 +1167,7 @@ impl Video {
                     if let Some(t) = o.subtitle {
                         self.sub_choice = SubChoice::Track(t);
                     }
-                    self.subs.canvas = o
-                        .stream(o.video)
-                        .map_or((0, 0), |s| (s.width, s.height));
+                    self.subs.canvas = o.stream(o.video).map_or((0, 0), |s| (s.width, s.height));
                 }
                 self.autoload_subtitles(cx);
                 self.tell_windows(transport::State::Playing);
@@ -1129,11 +1216,11 @@ impl Video {
             self.seek(a, true);
         }
         self.ticks += 1;
-        if self.ticks % 60 == 0 {
+        if self.ticks.is_multiple_of(60) {
             self.remember();
         }
         if let Some(t) = &self.transport
-            && self.ticks % 4 == 0
+            && self.ticks.is_multiple_of(4)
         {
             let _ = t.at(at, long);
         }
@@ -1168,8 +1255,12 @@ impl Video {
         let pic = self.picture;
         let mut layers = Vec::new();
         for part in [draw::Part::Bottom, draw::Part::Top] {
-            let Some(area) = self.part_area(part) else { continue };
-            let made = app::layer(cx.r, cx.st, area, d, cx.hover, |ui| self.draw_part(ui, part));
+            let Some(area) = self.part_area(part) else {
+                continue;
+            };
+            let made = app::layer(cx.r, cx.st, area, d, cx.hover, |ui| {
+                self.draw_part(ui, part)
+            });
             let Ok(pixels) = made else { continue };
             self.layer_id += 1;
             layers.push(Layer {
@@ -1322,15 +1413,29 @@ impl Video {
                 .tracks(Media::Audio)
                 .into_iter()
                 .map(|t| {
-                    let name = o.as_ref().and_then(|o| o.stream(Some(t))).map(|s| s.name()).unwrap_or_default();
-                    check(P_AUDIO_TRACK + t, &name, o.as_ref().is_some_and(|o| o.audio == Some(t)), true)
+                    let name = o
+                        .as_ref()
+                        .and_then(|o| o.stream(Some(t)))
+                        .map(|s| s.name())
+                        .unwrap_or_default();
+                    check(
+                        P_AUDIO_TRACK + t,
+                        &name,
+                        o.as_ref().is_some_and(|o| o.audio == Some(t)),
+                        true,
+                    )
                 })
                 .collect();
             a.push(Entry::Separator);
             a.push(item(P_AUDIO_LATER, '\u{E72A}', "Delay +50 ms (K)"));
             a.push(item(P_AUDIO_SOONER, '\u{E72B}', "Delay \u{2212}50 ms (J)"));
             a.push(check(P_MUTE, "Mute", self.settings.muted, true));
-            a.push(check(P_NORMALIZE, "Even out the loudness", self.settings.normalize, true));
+            a.push(check(
+                P_NORMALIZE,
+                "Even out the loudness",
+                self.settings.normalize,
+                true,
+            ));
             let presets = PRESETS
                 .iter()
                 .enumerate()
@@ -1346,14 +1451,33 @@ impl Video {
             out.push(Entry::Separator);
             out.push(sub('\u{E8D6}', "Audio", a));
             // Subtitles.
-            let mut s = vec![check(P_SUB_OFF, "Off", self.sub_choice == SubChoice::Off, true)];
+            let mut s = vec![check(
+                P_SUB_OFF,
+                "Off",
+                self.sub_choice == SubChoice::Off,
+                true,
+            )];
             for t in self.tracks(Media::Subtitle) {
-                let name = o.as_ref().and_then(|o| o.stream(Some(t))).map(|s| s.name()).unwrap_or_default();
-                s.push(check(P_SUB_TRACK + t, &name, self.sub_choice == SubChoice::Track(t), true));
+                let name = o
+                    .as_ref()
+                    .and_then(|o| o.stream(Some(t)))
+                    .map(|s| s.name())
+                    .unwrap_or_default();
+                s.push(check(
+                    P_SUB_TRACK + t,
+                    &name,
+                    self.sub_choice == SubChoice::Track(t),
+                    true,
+                ));
             }
             for (i, f) in self.beside.iter().enumerate() {
                 let name = playlist::name(&f.to_string_lossy());
-                s.push(check(P_SUB_EXTERNAL + i, &name, self.sub_choice == SubChoice::File(f.clone()), true));
+                s.push(check(
+                    P_SUB_EXTERNAL + i,
+                    &name,
+                    self.sub_choice == SubChoice::File(f.clone()),
+                    true,
+                ));
             }
             s.push(Entry::Separator);
             s.push(item(P_SUB_FILE, '\u{E8E5}', "Open a subtitle file..."));
@@ -1403,20 +1527,36 @@ impl Video {
                 sub('\u{E8B9}', "Deinterlace", deint),
                 item(P_ADJUST, '\u{E790}', "Adjust colors and sound..."),
                 item(P_SNAPSHOT, '\u{E722}', "Take a snapshot (Shift+S)"),
-                check(P_HARDWARE, "Decode on the graphics card", self.settings.hardware, true),
+                check(
+                    P_HARDWARE,
+                    "Decode on the graphics card",
+                    self.settings.hardware,
+                    true,
+                ),
             ];
             out.push(sub('\u{E714}', "Video", v));
             // Playback.
             let speeds = SPEEDS
                 .iter()
                 .enumerate()
-                .map(|(i, s)| check(P_SPEED + i, &format!("{}\u{D7}", trim(*s)), (self.speed - s).abs() < 1e-6, true))
+                .map(|(i, s)| {
+                    check(
+                        P_SPEED + i,
+                        &format!("{}\u{D7}", trim(*s)),
+                        (self.speed - s).abs() < 1e-6,
+                        true,
+                    )
+                })
                 .collect();
-            let repeat = [("Off", Repeat::Off), ("All", Repeat::All), ("This one", Repeat::One)]
-                .iter()
-                .enumerate()
-                .map(|(i, (n, r))| check(P_REPEAT + i, n, self.settings.repeat == *r, true))
-                .collect();
+            let repeat = [
+                ("Off", Repeat::Off),
+                ("All", Repeat::All),
+                ("This one", Repeat::One),
+            ]
+            .iter()
+            .enumerate()
+            .map(|(i, (n, r))| check(P_REPEAT + i, n, self.settings.repeat == *r, true))
+            .collect();
             let p = vec![
                 sub('\u{EC4A}', "Speed", speeds),
                 item(P_STEP, '\u{E893}', "Next picture (E)"),
@@ -1446,13 +1586,33 @@ impl Video {
         }
         out.push(Entry::Separator);
         if film {
-            out.push(check(P_INFO, "Information (Ctrl+I)", self.panel == Panel::Info, true));
+            out.push(check(
+                P_INFO,
+                "Information (Ctrl+I)",
+                self.panel == Panel::Info,
+                true,
+            ));
         }
-        out.push(check(P_LIST, "Playlist (Ctrl+L)", self.panel == Panel::List, true));
+        out.push(check(
+            P_LIST,
+            "Playlist (Ctrl+L)",
+            self.panel == Panel::List,
+            true,
+        ));
         out.push(check(P_TOP, "Always on top", self.settings.on_top, true));
         out.push(check(P_FULL, "Full screen (F)", self.full.is_some(), true));
-        out.push(check(P_REMAINING, "Show the time left", self.settings.remaining, true));
-        out.push(check(P_RESUME, "Continue where films were left off", self.settings.resume, true));
+        out.push(check(
+            P_REMAINING,
+            "Show the time left",
+            self.settings.remaining,
+            true,
+        ));
+        out.push(check(
+            P_RESUME,
+            "Continue where films were left off",
+            self.settings.resume,
+            true,
+        ));
         out.push(Entry::Separator);
         out.push(item(P_QUIT, '\u{E711}', "Quit (Ctrl+Q)"));
         out
@@ -1535,7 +1695,7 @@ impl Video {
             P_FROM_START => self.seek(0.0, true),
             i if (P_ROW..P_ROW + 100_000).contains(&i) => {
                 let row = i - P_ROW;
-                if row % 2 == 0 {
+                if row.is_multiple_of(2) {
                     self.play(row / 2, None, cx);
                 } else {
                     let i = row / 2;
@@ -1562,7 +1722,8 @@ impl Video {
                 s.save();
             }
             i if (P_DEINT..P_REPEAT).contains(&i) => {
-                let d = [Deinterlace::Auto, Deinterlace::On, Deinterlace::Off][(i - P_DEINT).min(2)];
+                let d =
+                    [Deinterlace::Auto, Deinterlace::On, Deinterlace::Off][(i - P_DEINT).min(2)];
                 self.set_deinterlace(d, cx);
             }
             i if (P_SPEED..P_DEINT).contains(&i) => {
@@ -1593,7 +1754,9 @@ impl Video {
             i if (P_SUB_TRACK..P_SUB_EXTERNAL).contains(&i) => {
                 self.choose_subtitles(SubChoice::Track(i - P_SUB_TRACK), cx);
             }
-            i if (P_AUDIO_TRACK..P_SUB_TRACK).contains(&i) => self.choose_audio(i - P_AUDIO_TRACK, cx),
+            i if (P_AUDIO_TRACK..P_SUB_TRACK).contains(&i) => {
+                self.choose_audio(i - P_AUDIO_TRACK, cx)
+            }
             _ => {}
         }
         self.apply_view();
@@ -1693,7 +1856,11 @@ impl Video {
             (0x52, false, false, false) => {
                 self.settings.shuffle = !self.settings.shuffle;
                 self.settings.save();
-                let w = if self.settings.shuffle { "Shuffle on" } else { "Shuffle off" };
+                let w = if self.settings.shuffle {
+                    "Shuffle on"
+                } else {
+                    "Shuffle off"
+                };
                 self.say(w, cx);
             }
             (0x41, false, false, false) => self.cycle_aspect(cx),
@@ -1732,7 +1899,8 @@ impl Video {
             return;
         }
         if !playlist::is_url(&u) {
-            self.error = Some("That is not an address of a stream (http, https, rtsp, rtmp ...).".into());
+            self.error =
+                Some("That is not an address of a stream (http, https, rtsp, rtmp ...).".into());
             return;
         }
         self.open(vec![u], cx);
@@ -1752,7 +1920,10 @@ impl Video {
                 self.hover_seek = Some(part);
                 let long = self.time().1;
                 // A key frame at a time while dragging, not more often than this.
-                if self.dragged_at.is_none_or(|t| t.elapsed() > Duration::from_millis(120)) {
+                if self
+                    .dragged_at
+                    .is_none_or(|t| t.elapsed() > Duration::from_millis(120))
+                {
                     self.dragged_at = Some(Instant::now());
                     self.seek(f64::from(part) * long, false);
                 }
@@ -1785,7 +1956,15 @@ impl Video {
         }
     }
 
-    fn down(&mut self, x: f32, y: f32, id: Option<Id>, button: Button, clicks: u32, cx: &mut Cx<'_>) -> bool {
+    fn down(
+        &mut self,
+        x: f32,
+        y: f32,
+        id: Option<Id>,
+        button: Button,
+        clicks: u32,
+        cx: &mut Cx<'_>,
+    ) -> bool {
         if button == Button::Right {
             if let Some((ROW, i)) = id {
                 let item = |id, glyph, label: &str| Entry::Item {
@@ -1837,7 +2016,9 @@ impl Video {
                 }
                 true
             }
-            Some(SCROLL | PANEL) | None if self.panel != Panel::None && x > self.picture.right() => {
+            Some(SCROLL | PANEL) | None
+                if self.panel != Panel::None && x > self.picture.right() =>
+            {
                 self.drag = Some(Drag::Scroll(y, self.scroll));
                 true
             }
@@ -1959,11 +2140,14 @@ impl Video {
                 if sh.hdr {
                     rows.push(("HDR".into(), "tone-mapped to SDR".into()));
                 }
-                rows.push(("Pictures".into(), format!(
-                    "{} shown, {} dropped",
-                    s.shown.load(Relaxed),
-                    s.dropped.load(Relaxed)
-                )));
+                rows.push((
+                    "Pictures".into(),
+                    format!(
+                        "{} shown, {} dropped",
+                        s.shown.load(Relaxed),
+                        s.dropped.load(Relaxed)
+                    ),
+                ));
             }
         }
         if s.audible.load(Relaxed) {
@@ -2006,7 +2190,9 @@ impl Video {
 fn submenu(all: &[Entry], label: &str) -> Vec<Entry> {
     all.iter()
         .find_map(|e| match e {
-            Entry::Sub { label: l, entries, .. } if l == label => Some(entries.clone()),
+            Entry::Sub {
+                label: l, entries, ..
+            } if l == label => Some(entries.clone()),
             _ => None,
         })
         .unwrap_or_default()
@@ -2036,14 +2222,18 @@ fn trim(s: f64) -> String {
     t.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-
 /// The pictures of the buttons in the taskbar's preview.
 fn thumb_icons(r: &Renderer, dpi: u32) -> Option<[Icon; 4]> {
     let px = dpi::to_px(16.0, dpi).clamp(16, 64) as u32;
     let one = |g: char| {
         let size = px as f32;
         let style = r
-            .text_style(crow_theme::FONT_ICONS, size * 0.75, WEIGHT_NORMAL, Align::Center)
+            .text_style(
+                crow_theme::FONT_ICONS,
+                size * 0.75,
+                WEIGHT_NORMAL,
+                Align::Center,
+            )
             .ok()?;
         let mut raster = r.raster(px, px).ok()?;
         let area = raster.area();
@@ -2057,7 +2247,12 @@ fn thumb_icons(r: &Renderer, dpi: u32) -> Option<[Icon; 4]> {
         let p = raster.read(area);
         Icon::from_pixels(p.width, p.height, &p.data)
     };
-    Some([one('\u{F8AC}')?, one('\u{F5B0}')?, one('\u{F8AE}')?, one('\u{F8AD}')?])
+    Some([
+        one('\u{F8AC}')?,
+        one('\u{F5B0}')?,
+        one('\u{F8AE}')?,
+        one('\u{F8AD}')?,
+    ])
 }
 
 impl App for Video {
@@ -2135,7 +2330,8 @@ impl App for Video {
                 }
                 let was = self.controls;
                 self.show_controls(cx);
-                let changed = before != self.hover_seek || was != self.controls || self.drag.is_some();
+                let changed =
+                    before != self.hover_seek || was != self.controls || self.drag.is_some();
                 if changed {
                     self.relayer();
                 }
@@ -2353,7 +2549,13 @@ fn snapshot(out: &str, args: &[String]) -> crow_win32::Result<()> {
         .get(2)
         .cloned()
         .or_else(|| args.get(1).filter(|a| a.parse::<f64>().is_err()).cloned())
-        .unwrap_or_else(|| if file.is_some() { "controls".into() } else { "empty".into() });
+        .unwrap_or_else(|| {
+            if file.is_some() {
+                "controls".into()
+            } else {
+                "empty".into()
+            }
+        });
     let r = Renderer::new()?;
     let mut v = Video::new(&r, Vec::new())?;
     v.silent = true;
@@ -2430,13 +2632,19 @@ fn snapshot(out: &str, args: &[String]) -> crow_win32::Result<()> {
 fn preview_now(file: &str, at: f64) -> Option<crow_render::Pixels> {
     use crow_render::ffmpeg::{Accel, Decoder, Frame, Got, Input, Scaler, Seek};
     let mut input = Input::open(file, Arc::default()).ok()?;
-    let v = input.streams().into_iter().find(|s| s.media == Some(Media::Video))?;
+    let v = input
+        .streams()
+        .into_iter()
+        .find(|s| s.media == Some(Media::Video))?;
     let mut d = Decoder::open(&input, v.index, Accel::Software { threads: 2 }).ok()?;
     d.key_frames_only();
     input.seek(at, Seek::Before).ok()?;
     let mut f = Frame::new().ok()?;
     while let Ok(Some(p)) = input.read() {
-        if p.stream() == v.index && d.send(Some(&p)).is_ok() && d.receive(&mut f).ok()? == Got::Frame {
+        if p.stream() == v.index
+            && d.send(Some(&p)).is_ok()
+            && d.receive(&mut f).ok()? == Got::Frame
+        {
             let h = (preview::WIDTH as f32 * v.height as f32 / v.width.max(1) as f32) as u32;
             return Scaler::default().bgra(&f, preview::WIDTH, h).ok();
         }

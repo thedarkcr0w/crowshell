@@ -93,7 +93,11 @@ impl From<Missing> for Error {
 pub type Result<T> = core::result::Result<T, Error>;
 
 fn check(code: c_int) -> Result<c_int> {
-    if code < 0 { Err(Error::of(code)) } else { Ok(code) }
+    if code < 0 {
+        Err(Error::of(code))
+    } else {
+        Ok(code)
+    }
 }
 
 /// A C string FFmpeg gave, or nothing.
@@ -360,7 +364,11 @@ impl Input {
     pub fn start(&self) -> f64 {
         // SAFETY: an open context.
         let s = unsafe { (*self.ctx).start_time };
-        if s == NO_TIME { 0.0 } else { s as f64 / TIME_BASE }
+        if s == NO_TIME {
+            0.0
+        } else {
+            s as f64 / TIME_BASE
+        }
     }
 
     pub fn bit_rate(&self) -> i64 {
@@ -451,7 +459,11 @@ impl Input {
                 info.width = p.width.max(0) as u32;
                 info.height = p.height.max(0) as u32;
                 info.sar = ratio(s.sample_aspect_ratio).or(ratio(p.sample_aspect_ratio));
-                let fps = (a.av_guess_frame_rate)(self.ctx, s as *const _ as *mut _, core::ptr::null_mut());
+                let fps = (a.av_guess_frame_rate)(
+                    self.ctx,
+                    s as *const _ as *mut _,
+                    core::ptr::null_mut(),
+                );
                 info.fps = ratio(fps).map(|(n, d)| f64::from(n) / f64::from(d));
                 info.pixel_format = text((a.av_get_pix_fmt_name)(p.format)).unwrap_or_default();
                 let d = (a.av_pix_fmt_desc_get)(p.format);
@@ -651,9 +663,9 @@ pub struct Hdr {
 /// The matrices, primaries and transfers the presenter tells apart.
 pub mod color {
     pub use super::sys::{
-        AVCOL_PRI_BT2020, AVCOL_PRI_BT709, AVCOL_SPC_BT2020_CL, AVCOL_SPC_BT2020_NCL,
-        AVCOL_SPC_BT470BG, AVCOL_SPC_BT709, AVCOL_SPC_FCC, AVCOL_SPC_SMPTE170M,
-        AVCOL_SPC_SMPTE240M, AVCOL_SPC_UNSPECIFIED, AVCOL_TRC_ARIB_STD_B67, AVCOL_TRC_SMPTE2084,
+        AVCOL_PRI_BT709, AVCOL_PRI_BT2020, AVCOL_SPC_BT470BG, AVCOL_SPC_BT709, AVCOL_SPC_BT2020_CL,
+        AVCOL_SPC_BT2020_NCL, AVCOL_SPC_FCC, AVCOL_SPC_SMPTE170M, AVCOL_SPC_SMPTE240M,
+        AVCOL_SPC_UNSPECIFIED, AVCOL_TRC_ARIB_STD_B67, AVCOL_TRC_SMPTE2084,
     };
 }
 
@@ -867,7 +879,10 @@ impl Frame {
         }
         let len = pitch as usize * (rows - 1) + pitch as usize;
         // SAFETY: a frame in memory has `rows` rows of `linesize` bytes in this plane.
-        Some((unsafe { core::slice::from_raw_parts(p, len) }, pitch as usize))
+        Some((
+            unsafe { core::slice::from_raw_parts(p, len) },
+            pitch as usize,
+        ))
     }
 }
 
