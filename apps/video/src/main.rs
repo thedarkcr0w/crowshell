@@ -1392,7 +1392,7 @@ impl Video {
             label: label.into(),
             entries,
         };
-        let film = self.engine.is_some();
+        let film = self.engine.is_some() || self.still.is_some();
         let o = self.opened.clone();
         let mut out = Vec::new();
         if film {
@@ -2558,6 +2558,7 @@ fn snapshot(out: &str, args: &[String]) -> crow_win32::Result<()> {
                 "empty".into()
             }
         });
+    crow_ui::shot::looks();
     let r = Renderer::new()?;
     let mut v = Video::new(&r, Vec::new())?;
     v.silent = true;

@@ -643,7 +643,17 @@ impl Video {
         match self.panel {
             Panel::List => self.draw_list(ui, body),
             Panel::Info => self.draw_info(ui, body),
-            Panel::Adjust => self.draw_adjust(ui, body),
+            Panel::Adjust => {
+                // As tall as what is in it.
+                const TALL: f32 = 760.0;
+                let most = (TALL - body.h).max(0.0);
+                self.scroll = self.scroll.min(most);
+                let at = self.scroll;
+                ui.clip(body, |ui| self.draw_adjust(ui, body));
+                if most > 0.0 {
+                    ui.scrollbar(body, at / most, body.h / TALL, SCROLL);
+                }
+            }
             Panel::None => {}
         }
     }
