@@ -79,13 +79,20 @@ const EDGE: f32 = 0.05;
 /// Gadgets are never drawn more than so many times their size by the automatic layout.
 pub const MOST_SCALE: f32 = 4.0;
 
+/// A screen no more than this many times as long as it is wide has its gadgets in rows and
+/// columns ([`grid`]), not in one line.
+const SQUARISH: f32 = 2.2;
+
 /// Where the automatic layout puts gadgets of these sizes on a screen of `size` (pure): the
-/// top left corner of each and how many times its size it is drawn. A screen taller than
-/// wide (or turned by a quarter) has them one under the other.
+/// top left corner of each and how many times its size it is drawn. A long screen has them
+/// side by side (one under the other when it stands); a squarer one in rows and columns.
 pub fn places(sizes: &[(f32, f32)], layout: Layout, size: (f32, f32)) -> Vec<(f32, f32, f32)> {
     let n = sizes.len();
     if n == 0 || size.0 <= 0.0 || size.1 <= 0.0 {
         return Vec::new();
+    }
+    if n > 1 && size.0.max(size.1) / size.0.min(size.1) <= SQUARISH {
+        return grid(sizes, layout, size);
     }
     // Along: the long side; across: the short one.
     let upright = size.1 > size.0;
@@ -359,6 +366,59 @@ pub fn fit(src: (u32, u32), dst: (u32, u32), how: Fit) -> Fitted {
             }
         }
     }
+}
+
+/// Gadgets in rows and columns: as many columns as make them largest (the smallest of them,
+/// or all with [`Layout::Same`]), each in the middle of its cell.
+fn grid(sizes: &[(f32, f32)], layout: Layout, size: (f32, f32)) -> Vec<(f32, f32, f32)> {
+    let n = sizes.len();
+    let edge = size.0.min(size.1) * EDGE;
+    let scales_for = |cols: usize| -> Vec<f32> {
+        let rows = n.div_ceil(cols);
+        let (cw, ch) = (size.0 / cols as f32, size.1 / rows as f32);
+        let each: Vec<f32> = sizes
+            .iter()
+            .map(|s| {
+                let k = ((cw - 2.0 * edge) / s.0.max(1.0)).min((ch - 2.0 * edge) / s.1.max(1.0));
+                k.clamp(0.05, MOST_SCALE)
+            })
+            .collect();
+        match layout {
+            Layout::Equal => each,
+            Layout::Same => vec![each.iter().copied().fold(f32::MAX, f32::min); n],
+        }
+    };
+    // The most of the screen covered, as long as none is much smaller than the rest.
+    let score = |k: &[f32]| -> f32 {
+        let area: f32 = sizes.iter().zip(k).map(|(s, k)| s.0 * s.1 * k * k).sum();
+        let least = k.iter().copied().fold(f32::MAX, f32::min);
+        let most = k.iter().copied().fold(0.0, f32::max);
+        area * (least / most.max(0.001)).sqrt()
+    };
+    let cols = (1..=n)
+        .max_by(|a, b| score(&scales_for(*a)).total_cmp(&score(&scales_for(*b))))
+        .unwrap_or(1);
+    let rows = n.div_ceil(cols);
+    let (cw, ch) = (size.0 / cols as f32, size.1 / rows as f32);
+    let k = scales_for(cols);
+    sizes
+        .iter()
+        .zip(k)
+        .enumerate()
+        .map(|(i, (s, k))| {
+            let (col, row) = ((i % cols) as f32, (i / cols) as f32);
+            // A last row that is not full is in the middle.
+            let in_row = if i / cols == rows - 1 {
+                n - cols * (rows - 1)
+            } else {
+                cols
+            };
+            let shift = (cols - in_row) as f32 * cw / 2.0;
+            let x = shift + col * cw + (cw - s.0 * k) / 2.0;
+            let y = row * ch + (ch - s.1 * k) / 2.0;
+            (x, y, k)
+        })
+        .collect()
 }
 
 /// One screen's settings.
@@ -1103,6 +1163,38 @@ mod tests {
     fn upright_strips_go_down() {
         let p = places(&[(100.0, 100.0); 2], Layout::Equal, (462.0, 1920.0));
         assert!(p[1].1 > p[0].1 && (p[0].0 - p[1].0).abs() < 0.01);
+    }
+
+    #[test]
+    fn square_screens_have_rows_and_columns() {
+        // Four meters on a square screen: two by two, much larger than in a line.
+        let sizes = [(236.0, 160.0); 4];
+        let p = places(&sizes, Layout::Equal, (480.0, 480.0));
+        let xs: Vec<i32> = p.iter().map(|q| q.0.round() as i32).collect();
+        let ys: Vec<i32> = p.iter().map(|q| q.1.round() as i32).collect();
+        assert!(xs[0] == xs[2] && xs[1] == xs[3] && xs[0] < xs[1], "{p:?}");
+        assert!(ys[0] == ys[1] && ys[2] == ys[3] && ys[0] < ys[2], "{p:?}");
+        assert!(p[0].2 > 0.8, "{p:?}");
+        for q in &p {
+            assert!(q.0 >= 0.0 && q.1 >= 0.0 && q.0 + 236.0 * q.2 <= 480.01);
+            assert!(q.1 + 160.0 * q.2 <= 480.01);
+        }
+        // Three on 320 x 240: the third in the middle of its row; none overlap.
+        let p = places(&[(200.0, 100.0); 3], Layout::Same, (320.0, 240.0));
+        for (i, a) in p.iter().enumerate() {
+            for b in &p[i + 1..] {
+                let apart = a.0 + 200.0 * a.2 <= b.0 + 0.01
+                    || b.0 + 200.0 * b.2 <= a.0 + 0.01
+                    || a.1 + 100.0 * a.2 <= b.1 + 0.01
+                    || b.1 + 100.0 * b.2 <= a.1 + 0.01;
+                assert!(apart, "{p:?}");
+            }
+        }
+        // One alone fills the screen; a long bar still has them side by side.
+        let one = places(&[(100.0, 100.0)], Layout::Equal, (480.0, 480.0));
+        assert!((one[0].2 - 4.0).abs() < 0.01);
+        let bar = places(&sizes, Layout::Equal, (1920.0, 462.0));
+        assert!(bar.iter().all(|q| (q.1 - bar[0].1).abs() < 0.01));
     }
 
     #[test]
