@@ -128,6 +128,7 @@ $top = @"
 use super::dll::functions;
 
 "@
-[IO.File]::WriteAllText($out, ($top + $text) -replace "`r`n", "`n", (New-Object Text.UTF8Encoding $false))
+$whole = ($top + $text) -replace "`r`n", "`n"
+[IO.File]::WriteAllText($out, $whole, (New-Object Text.UTF8Encoding $false))
 Remove-Item $raw
 Write-Host "wrote $out"
