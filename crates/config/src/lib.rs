@@ -20,10 +20,16 @@ pub mod power;
 pub mod saver;
 pub mod snip;
 pub mod trayapps;
+pub mod update;
 pub mod usbscreen;
 pub mod zones;
 
 use std::path::PathBuf;
+
+/// The version of CrowShell, the one for all of its programs: the workspace's version in
+/// `Cargo.toml` (`[workspace.package]`), which every crate takes. `scripts/make-release.ps1`
+/// names the release after it, and the updater compares with it (`update`).
+pub const CROWSHELL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Name of the registered window message that tells the shell the settings file changed.
 pub const CHANGED_MESSAGE: &str = "CrowShell.SettingsChanged";

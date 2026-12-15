@@ -65,7 +65,13 @@ fn goes_on(range: &str, from: u64, size: u64) -> bool {
 
 /// Downloads it. `on` hears how many bytes are there (or checked) and says whether to go on.
 /// `again` is the first wait before trying again, which doubles.
-pub fn fetch(
+pub fn fetch(i: &Item, again: Duration, on: impl FnMut(Step, u64) -> bool) -> Result<(), Failure> {
+    fetch_as("CrowShell", i, again, on)
+}
+
+/// [`fetch`], with `agent` as the `User-Agent` ([`http::request_as`]).
+pub fn fetch_as(
+    agent: &str,
     i: &Item,
     again: Duration,
     mut on: impl FnMut(Step, u64) -> bool,
@@ -112,7 +118,7 @@ pub fn fetch(
         let mut whole = false; // it sends all of it again
         let mut wrong = false; // it sends something else
         let mut broken: Option<std::io::Error> = None;
-        let r = http::request(&question, |h, data| {
+        let r = http::request_as(agent, &question, |h, data| {
             if data.is_empty() {
                 // The beginning of its answer.
                 status = h.status;
