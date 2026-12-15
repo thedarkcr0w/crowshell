@@ -233,13 +233,10 @@ fn run(win: Win, state: &State) {
         if state.end.load(Relaxed) {
             return;
         }
-        if state.hidden.load(Relaxed) {
-            if let Some(s) = &mut screen {
-                s.release();
-            }
-            screen = None;
-            state.signal.wait(None);
-            continue;
+        // Minimized: nothing is kept for drawing, but the pictures go on (and the film ends).
+        let hidden = state.hidden.load(Relaxed);
+        if hidden && let Some(mut s) = screen.take() {
+            s.release();
         }
         let (engine, view, look, snapshot) = {
             let mut w = lock(&state.wishes);
@@ -376,6 +373,16 @@ fn run(win: Win, state: &State) {
             if t <= 0.0 {
                 redraw = true;
             }
+        }
+        if hidden {
+            if let Some(tx) = snapshot {
+                let _ = tx.send(Err("The window is minimized.".to_string()));
+            }
+            match wait {
+                Some(w) => sleep(&state.signal, w),
+                None => state.signal.wait(None),
+            }
+            continue;
         }
         if screen.is_none() {
             screen = crate::screen::device().and_then(|d| {

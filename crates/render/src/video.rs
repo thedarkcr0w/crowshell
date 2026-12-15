@@ -1336,7 +1336,9 @@ mod tests {
             }
             for (plane, value, rows) in [(0, code, 16), (1, 512, 8), (2, 512, 8)] {
                 for y in 0..rows {
-                    let row = (*g).data[plane].add(y * (*g).linesize[plane] as usize).cast::<u16>();
+                    let row = (*g).data[plane]
+                        .add(y * (*g).linesize[plane] as usize)
+                        .cast::<u16>();
                     for x in 0..16 / if plane == 0 { 1 } else { 2 } {
                         *row.add(x) = value;
                     }
@@ -1374,7 +1376,10 @@ mod tests {
         let peak = level(&mut s, nits(1000.0));
         let over = level(&mut s, nits(4000.0));
         assert!(black < 4, "{black}");
-        assert!(black < hundred && hundred < white && white < peak, "{hundred} {white} {peak}");
+        assert!(
+            black < hundred && hundred < white && white < peak,
+            "{hundred} {white} {peak}"
+        );
         assert!(peak >= 250 && over >= 250, "{peak} {over}");
         assert!((150..250).contains(&hundred), "{hundred}");
     }

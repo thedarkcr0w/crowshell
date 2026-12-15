@@ -1207,6 +1207,8 @@ impl Video {
     }
 
     fn tick(&mut self, cx: &Cx<'_>) {
+        // Windows' timers come again until they are stopped: this one only while it plays.
+        cx.stop(T_TICK);
         if self.engine.is_none() {
             return;
         }
@@ -2512,6 +2514,14 @@ impl Video {
 }
 
 fn run(files: Vec<String>) -> crow_win32::Result<()> {
+    // Handed over by their full names: the other window has another folder.
+    let files: Vec<String> = files
+        .into_iter()
+        .map(|f| match playlist::is_url(&f) {
+            true => f,
+            false => std::path::absolute(&f).map_or(f, |p| p.to_string_lossy().into_owned()),
+        })
+        .collect();
     // One window: files go to the one that is open.
     let mut only = None;
     if std::env::var_os("CROWSHELL_TEST_MONITOR").is_none() {
