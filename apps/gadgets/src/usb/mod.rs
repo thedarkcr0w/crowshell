@@ -381,7 +381,9 @@ impl Host {
     }
 
     fn rest(&mut self, win: Win) {
-        let resting = !self.shared.display_on.get() || self.shared.live.locked.get();
+        // The test picture is asked for by hand: it is shown whatever the displays do.
+        let asleep = !self.shared.display_on.get() || self.shared.live.locked.get();
+        let resting = asleep && self.test_only.is_none();
         if self.resting == resting {
             return;
         }
