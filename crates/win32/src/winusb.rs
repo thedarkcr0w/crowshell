@@ -103,10 +103,7 @@ pub const KNOWN: [Kind; 7] = [
         Some(Wire::Ly1),
     ),
     kind(0x0416, 0x5302, "Thermalright screen (HID)", Some(Wire::Hid)),
-    Kind {
-        why: "not spoken yet",
-        ..kind(0x0416, 0x5406, "Thermalright screen (ALi)", None)
-    },
+    kind(0x0416, 0x5406, "Thermalright screen (ALi)", Some(Wire::Ali)),
     Kind {
         why: "not spoken yet",
         ..kind(0x87AD, 0x70DB, "Thermalright screen", None)
