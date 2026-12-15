@@ -55,6 +55,8 @@ pub struct Stills {
     cut: Option<((u32, u32), (u32, u32))>,
     /// How long it is.
     pub seconds: f64,
+    /// The last picture read, until it is copied or the next is read.
+    held: Option<IMFSample>,
 }
 
 fn both(a: u32, b: u32) -> u64 {
@@ -103,6 +105,7 @@ impl Stills {
                 size: (cw, ch),
                 cut: None,
                 seconds: 0.0,
+                held: None,
             };
             // Only the part that is seen, at its size, when the video processor lets it be
             // asked for; else the whole picture, cut here.
@@ -171,10 +174,10 @@ impl Stills {
         None
     }
 
-    /// The next picture, as opaque BGRA rows of [`Stills::size`] written into `into` (made as
-    /// large as one is), and when in the film it is, in seconds; `into: None` skips it
-    /// without copying. `None` at the end.
-    pub fn next(&mut self, into: Option<&mut Vec<u8>>) -> crate::Result<Option<f64>> {
+    /// Reads the next picture; when in the film it is, in seconds. `None` at the end. It is
+    /// only copied when asked ([`Stills::copy`]).
+    pub fn next(&mut self) -> crate::Result<Option<f64>> {
+        self.held = None;
         loop {
             let (mut flags, mut at) = (0u32, 0i64);
             let mut sample: Option<IMFSample> = None;
@@ -201,11 +204,8 @@ impl Stills {
             }
             // A gap in the stream: there is more after it.
             let Some(sample) = sample else { continue };
-            let seconds = at as f64 / SECOND;
-            if let Some(into) = into {
-                self.copy(&sample, into)?;
-            }
-            return Ok(Some(seconds));
+            self.held = Some(sample);
+            return Ok(Some(at as f64 / SECOND));
         }
     }
 
@@ -224,7 +224,10 @@ impl Stills {
         Ok(())
     }
 
-    fn copy(&self, sample: &IMFSample, into: &mut Vec<u8>) -> crate::Result<()> {
+    /// The picture read last, as opaque BGRA rows of [`Stills::size`] written into `into`
+    /// (made as large as one is).
+    pub fn copy(&self, into: &mut Vec<u8>) -> crate::Result<()> {
+        let sample = self.held.as_ref().ok_or_else(crate::Error::empty)?;
         let (w, h) = self.size;
         let (made, (cx, cy)) = self.cut.unwrap_or((self.size, (0, 0)));
         let row = w as usize * 4;
@@ -284,6 +287,7 @@ impl Stills {
 
     /// From the beginning again.
     pub fn rewind(&mut self) -> crate::Result<()> {
+        self.held = None;
         let at = PROPVARIANT::from(0i64);
         // SAFETY: no time format means the usual one; the value outlives the call.
         unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &at) }
@@ -401,7 +405,8 @@ mod tests {
         assert_eq!(s.size, (80, 48));
         assert!(s.seconds > 1.0 && s.seconds < 1.5, "{}", s.seconds);
         let mut buf = Vec::new();
-        let at = s.next(Some(&mut buf)).unwrap().unwrap();
+        let at = s.next().unwrap().unwrap();
+        s.copy(&mut buf).unwrap();
         assert!(at < 0.05);
         assert_eq!(buf.len(), 80 * 48 * 4);
         let px = |b: &[u8], x: usize, y: usize, w: usize| {
@@ -415,14 +420,17 @@ mod tests {
         assert!(left[2] > 80 && left[0] < 60 && left[3] == 255, "{left:?}");
         assert!(right[0] > 80 && right[2] < 60, "{right:?}");
         assert!(top[1] > 120 && top[0] < 60 && top[2] < 60, "{top:?}");
-        // Skipped ones are not copied; all of them, then the end, then again from the start.
+        // Skipped ones are not copied; all of them, then the end (nothing to copy), then again
+        // from the start.
         let mut n = 1;
-        while s.next(None).unwrap().is_some() {
+        while s.next().unwrap().is_some() {
             n += 1;
         }
         assert_eq!(n, 12);
+        assert!(s.copy(&mut buf).is_err());
         s.rewind().unwrap();
-        assert!(s.next(Some(&mut buf)).unwrap().is_some());
+        assert!(s.next().unwrap().is_some());
+        assert!(s.copy(&mut buf).is_ok());
         drop(s);
         // Only the right half, twice as large: all blue.
         let mut s = Stills::open(&path, false, |_| Wanted {
@@ -433,7 +441,8 @@ mod tests {
         assert_eq!(s.size, (120, 100));
         // Windows' video processor made only that part.
         assert!(s.cut.is_none());
-        s.next(Some(&mut buf)).unwrap().unwrap();
+        s.next().unwrap().unwrap();
+        s.copy(&mut buf).unwrap();
         assert_eq!(buf.len(), 120 * 100 * 4);
         for (x, y) in [(5, 5), (60, 50), (115, 95)] {
             let p = px(&buf, x, y, 120);
@@ -448,5 +457,39 @@ mod tests {
             .is_err()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 1080p film of ten seconds that moves, for measuring what showing one costs:
+    /// `CROWSHELL_STILLS_FILM=<file.mp4> cargo test -p crow-win32 a_film_to_measure_with --
+    /// --ignored`.
+    #[test]
+    #[ignore = "makes a film for measuring"]
+    fn a_film_to_measure_with() {
+        let Some(path) = std::env::var_os("CROWSHELL_STILLS_FILM") else {
+            return;
+        };
+        let _com = crate::com::init_mta();
+        let (w, h) = (1920u32, 1080u32);
+        // A wide band of colors that slides along, and a bright bar that goes down.
+        let band: Vec<u8> = (0..w * 2)
+            .flat_map(|x| {
+                let t = x as f32 / w as f32 * std::f32::consts::TAU;
+                let c = |p: f32| ((t + p).sin() * 100.0 + 120.0) as u8;
+                [c(0.0), c(2.1), c(4.2), 255]
+            })
+            .collect();
+        write_film(std::path::Path::new(&path), (w, h), 30, 300, |i| {
+            let shift = (i * 16 % w) as usize * 4;
+            let mut v = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                if (y + i * 6) % h < 40 {
+                    v.extend(std::iter::repeat_n(230u8, (w * 4) as usize));
+                } else {
+                    v.extend_from_slice(&band[shift..shift + (w * 4) as usize]);
+                }
+            }
+            v
+        })
+        .unwrap();
     }
 }

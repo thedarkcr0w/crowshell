@@ -19,8 +19,12 @@
 //! - `--usb-screen`: draws gadgets on the USB screens that are on in Settings ([`usb`]; the
 //!   dock starts it); `--usb-screen --test <serial>`: the test picture on that one, ten
 //!   seconds.
+//! - `--usb-screen --boot`: what Windows' task runs as the system before anyone signs in
+//!   (Settings' "Show before signing in"), from `%ProgramData%\CrowShell\usbscreen.ini`.
 //! - `--snapshot-usb-screen out.png [serial] [--test]`: what a USB screen shows, with
 //!   made-up numbers (`CROWSHELL_SNAPSHOT_USBSCREEN=demo`: with the usual settings).
+//! - `--snapshot-usb-screen-parts <dir> <settings.ini> <serial> [--palette]`: what Settings'
+//!   editor draws with (the background, each gadget, every gadget to choose).
 //! - `--snapshot out.png [gadget|gallery|sidebar|meters]`: draws to a file, without a
 //!   display (`meters`: all of those, in every style); `--snapshot out.png <gadget> menu`
 //!   draws its menu.
@@ -101,10 +105,17 @@ fn main() -> ExitCode {
         Some("--gallery") => gallery::run(),
         Some("--usb-screen") => match arg(1) {
             Some("--test") => match arg(2) {
-                Some(serial) => usb::run(Some(serial.to_string())),
+                Some(serial) => usb::run(usb::Mode::Test(serial.to_string())),
                 None => return usage(),
             },
-            _ => usb::run(None),
+            Some("--boot") => usb::run(usb::Mode::Boot),
+            _ => usb::run(usb::Mode::Mine),
+        },
+        Some("--snapshot-usb-screen-parts") => match (arg(1), arg(2), arg(3)) {
+            (Some(dir), Some(ini), Some(serial)) => {
+                usb::parts(dir, ini, serial, arg(4) == Some("--palette"))
+            }
+            _ => return usage(),
         },
         Some("--snapshot-usb-screen") => match arg(1) {
             Some(out) => {

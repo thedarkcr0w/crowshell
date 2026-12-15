@@ -604,9 +604,22 @@ impl UsbScreens {
 
     pub fn load() -> Self {
         Self::path()
-            .and_then(|p| crate::file::load(&p))
+            .map(|p| Self::load_from(&p))
+            .unwrap_or_default()
+    }
+
+    /// The settings in another file (the copy the system's task reads, a check's).
+    pub fn load_from(p: &std::path::Path) -> Self {
+        crate::file::load(p)
             .map(|t| Self::parse(&t))
             .unwrap_or_default()
+    }
+
+    /// The copy of the settings that is drawn from before anyone signs in
+    /// (`%ProgramData%\CrowShell\usbscreen.ini`, which only administrators can write).
+    pub fn machine_path() -> Option<PathBuf> {
+        let data = PathBuf::from(std::env::var_os("ProgramData")?);
+        Some(data.join("CrowShell").join("usbscreen.ini"))
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -659,6 +672,26 @@ pub struct Seen {
     /// Its size in pixels, as built in (before it is turned); 0 while unknown.
     pub width: u32,
     pub height: u32,
+    /// The rows Thermalright's own app sends, where it sends fewer than there are (0: none).
+    pub short_rows: u32,
+}
+
+/// The 9.16" bar's size, while a screen has not said what it is.
+pub const BAR: (u32, u32, u32) = (1920, 480, 462);
+
+/// The size a screen is drawn at, upright as the user sees it, and how far that is turned to
+/// be sent (clockwise): of its settings and what it said of itself.
+pub fn canvas(cfg: &Screen, seen: Option<&Seen>) -> (u32, u32, u32) {
+    let (w, h, short) = match seen {
+        Some(s) if s.width > 0 && s.height > 0 => (s.width, s.height, s.short_rows),
+        _ => BAR,
+    };
+    let rows = if cfg.short && short > 0 { short } else { h };
+    let degrees = cfg.turn.unwrap_or_else(|| seen.map_or(0, |s| s.turn));
+    match degrees {
+        90 | 270 => (rows, w, degrees),
+        _ => (w, rows, degrees),
+    }
 }
 
 /// Everything [`Seen`].
@@ -696,6 +729,7 @@ impl State {
                 "trouble" => s.trouble = v == "true",
                 "width" => s.width = v.parse().unwrap_or(0).min(8192),
                 "height" => s.height = v.parse().unwrap_or(0).min(8192),
+                "short_rows" => s.short_rows = v.parse().unwrap_or(0).min(8192),
                 _ => {}
             }
         }
@@ -710,13 +744,14 @@ impl State {
                 let k = &s.serial;
                 format!(
                     "{k}.name = {}\n{k}.turn = {}\n{k}.status = {}\n{k}.trouble = {}\n\
-                     {k}.width = {}\n{k}.height = {}\n",
+                     {k}.width = {}\n{k}.height = {}\n{k}.short_rows = {}\n",
                     one_line(&s.name),
                     s.turn,
                     one_line(&s.status),
                     s.trouble,
                     s.width,
                     s.height,
+                    s.short_rows,
                 )
             })
             .collect()
@@ -811,14 +846,31 @@ mod tests {
         s.turn = 180;
         s.status = "In use by another app\r\n(close it)".into();
         s.trouble = true;
-        (s.width, s.height) = (1920, 462);
+        (s.width, s.height, s.short_rows) = (1920, 480, 462);
         let name = s.name.clone();
         let back = State::parse(&st.to_text());
         let b = back.get("202551DDCA23").unwrap();
         assert_eq!(
-            (b.turn, b.trouble, b.width, b.height),
-            (180, true, 1920, 462)
+            (b.turn, b.trouble, b.width, b.height, b.short_rows),
+            (180, true, 1920, 480, 462)
         );
+        // What is drawn: 462 rows unless asked for all, turned as it says or as the user said.
+        let mut cfg = Screen::new("x");
+        assert_eq!(canvas(&cfg, Some(b)), (1920, 462, 180));
+        assert_eq!(canvas(&cfg, None), (1920, 462, 0));
+        cfg.short = false;
+        assert_eq!(canvas(&cfg, Some(b)), (1920, 480, 180));
+        cfg.turn = Some(90);
+        assert_eq!(canvas(&cfg, Some(b)), (480, 1920, 90));
+        // A round screen of 480 x 480 with no short rows.
+        let round = Seen {
+            width: 480,
+            height: 480,
+            ..Default::default()
+        };
+        cfg.short = true;
+        cfg.turn = None;
+        assert_eq!(canvas(&cfg, Some(&round)), (480, 480, 0));
         assert_eq!(b.status, "In use by another app  (close it)");
         assert_eq!(b.name, name);
     }
