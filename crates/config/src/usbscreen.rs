@@ -2,6 +2,10 @@
 //! `%LOCALAPPDATA%\CrowShell\usbscreen.ini`, written by Settings and read by the process that
 //! draws them (`crowshell-gadgets --usb-screen`), which the dock starts when one is on. What
 //! that process found out about each screen it writes to `usbscreen-state.ini` for Settings.
+//!
+//! Gadgets go where the automatic layout puts them, or where the user put them in Settings'
+//! editor ([`Place`]: parts of the screen, so a place stays when the screen's size changes).
+//! Behind them is a color, a picture, an animated GIF or a film ([`Backdrop`]).
 
 use std::path::PathBuf;
 
@@ -69,14 +73,296 @@ impl Layout {
 
 /// Most gadgets on one screen.
 pub const MOST_GADGETS: usize = 8;
+
+/// The edge the automatic layout leaves around the gadgets, of the screen's short side.
+const EDGE: f32 = 0.05;
+/// Gadgets are never drawn more than so many times their size by the automatic layout.
+pub const MOST_SCALE: f32 = 4.0;
+
+/// Where the automatic layout puts gadgets of these sizes on a screen of `size` (pure): the
+/// top left corner of each and how many times its size it is drawn. A screen taller than
+/// wide (or turned by a quarter) has them one under the other.
+pub fn places(sizes: &[(f32, f32)], layout: Layout, size: (f32, f32)) -> Vec<(f32, f32, f32)> {
+    let n = sizes.len();
+    if n == 0 || size.0 <= 0.0 || size.1 <= 0.0 {
+        return Vec::new();
+    }
+    // Along: the long side; across: the short one.
+    let upright = size.1 > size.0;
+    let (long, short) = if upright { (size.1, size.0) } else { size };
+    let along = |s: (f32, f32)| if upright { s.1 } else { s.0 };
+    let across = |s: (f32, f32)| if upright { s.0 } else { s.1 };
+    let edge = short * EDGE;
+    let room = short - 2.0 * edge;
+    let scales: Vec<f32> = match layout {
+        Layout::Equal => {
+            let part = long / n as f32 - 2.0 * edge;
+            sizes
+                .iter()
+                .map(|s| (part / along(*s).max(1.0)).min(room / across(*s).max(1.0)))
+                .collect()
+        }
+        Layout::Same => {
+            let s = sizes
+                .iter()
+                .map(|s| room / across(*s).max(1.0))
+                .fold(f32::MAX, f32::min);
+            let wide: f32 = sizes.iter().map(|z| along(*z)).sum();
+            let fits = (long - (n as f32 + 1.0) * edge) / wide.max(1.0);
+            vec![s.min(fits); n]
+        }
+    };
+    let scales: Vec<f32> = scales.iter().map(|s| s.clamp(0.05, MOST_SCALE)).collect();
+    let mut out = Vec::with_capacity(n);
+    match layout {
+        Layout::Equal => {
+            let part = long / n as f32;
+            for (i, (s, k)) in sizes.iter().zip(&scales).enumerate() {
+                let (a, c) = (along(*s) * k, across(*s) * k);
+                let at = part * i as f32 + (part - a) / 2.0;
+                let cross = (short - c) / 2.0;
+                out.push((at, cross, *k));
+            }
+        }
+        Layout::Same => {
+            let used: f32 = sizes.iter().zip(&scales).map(|(s, k)| along(*s) * k).sum();
+            let gap = (long - used) / (n as f32 + 1.0);
+            let mut at = gap;
+            for (s, k) in sizes.iter().zip(&scales) {
+                let cross = (short - across(*s) * k) / 2.0;
+                out.push((at, cross, *k));
+                at += along(*s) * k + gap;
+            }
+        }
+    }
+    if upright {
+        out.iter_mut().for_each(|p| (p.0, p.1) = (p.1, p.0));
+    }
+    out
+}
 /// What can be chosen: how often the picture is sent again when nothing changed (the screen
 /// shows its own logo two or three seconds after the last one), in milliseconds, and how
 /// many new pictures a second there may be at most.
 pub const RESENDS: [u32; 3] = [250, 500, 1000];
 pub const RATES: [u32; 4] = [1, 2, 5, 10];
 
-/// One screen's settings.
+/// Where a gadget is on the screen, as the user sees it: its box, in parts of the screen's
+/// width and height from the top left corner. The gadget is drawn as large as fits in it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Place {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// The smallest a box can be, of the screen.
+pub const LEAST_PART: f32 = 0.02;
+
+impl Place {
+    /// Within the screen and no smaller than [`LEAST_PART`]; `None` for what is no number.
+    pub fn kept_in(self) -> Option<Self> {
+        let all = [self.x, self.y, self.w, self.h];
+        if all.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let w = self.w.clamp(LEAST_PART, 1.0);
+        let h = self.h.clamp(LEAST_PART, 1.0);
+        Some(Self {
+            x: self.x.clamp(0.0, 1.0 - w),
+            y: self.y.clamp(0.0, 1.0 - h),
+            w,
+            h,
+        })
+    }
+
+    /// Its box on a screen of `size` pixels.
+    pub fn on(self, size: (f32, f32)) -> (f32, f32, f32, f32) {
+        (
+            self.x * size.0,
+            self.y * size.1,
+            self.w * size.0,
+            self.h * size.1,
+        )
+    }
+
+    /// A box of `size` pixels' screen, as a place.
+    pub fn of(b: (f32, f32, f32, f32), size: (f32, f32)) -> Self {
+        let (sw, sh) = (size.0.max(1.0), size.1.max(1.0));
+        Self {
+            x: b.0 / sw,
+            y: b.1 / sh,
+            w: b.2 / sw,
+            h: b.3 / sh,
+        }
+    }
+
+    /// Where a gadget of `natural` size goes in this box on a screen of `size` pixels: its
+    /// top left corner and how many times its size it is drawn (as large as fits, in the
+    /// middle of the box).
+    pub fn fitted(self, natural: (f32, f32), size: (f32, f32)) -> (f32, f32, f32) {
+        let (x, y, w, h) = self.on(size);
+        let (nw, nh) = (natural.0.max(1.0), natural.1.max(1.0));
+        let s = (w / nw).min(h / nh).clamp(0.01, MOST_SCALE * 4.0);
+        (x + (w - nw * s) / 2.0, y + (h - nh * s) / 2.0, s)
+    }
+
+    fn to_text(self) -> String {
+        format!("{:.4} {:.4} {:.4} {:.4}", self.x, self.y, self.w, self.h)
+    }
+
+    fn parse(t: &str) -> Option<Self> {
+        let v: Vec<f32> = t
+            .split_whitespace()
+            .map(|n| n.parse().ok())
+            .collect::<Option<_>>()?;
+        let [x, y, w, h] = v[..] else { return None };
+        Self { x, y, w, h }.kept_in()
+    }
+}
+
+/// How a picture or film fills the screen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Fit {
+    /// All of the screen; what is wider or taller than it is cut off.
+    #[default]
+    Fill,
+    /// All of the picture, with bars of the color beside it.
+    Fit,
+    /// All of the picture on all of the screen, out of shape.
+    Stretch,
+}
+
+impl Fit {
+    pub const ALL: [(Fit, &'static str, &'static str); 3] = [
+        (Fit::Fill, "fill", "Fill"),
+        (Fit::Fit, "fit", "Fit"),
+        (Fit::Stretch, "stretch", "Stretch"),
+    ];
+
+    fn key(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|f| f.0 == self)
+            .map_or("fill", |f| f.1)
+    }
+}
+
+/// What a background file is, by its name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Picture,
+    /// A GIF: a picture, or one that moves.
+    Gif,
+    Film,
+}
+
+/// The kinds of files a background can be, for the file picker.
+pub const PICTURES: &str = "*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.tif;*.tiff;*.gif";
+pub const FILMS: &str = "*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.mkv;*.webm";
+
+impl Kind {
+    pub fn of(path: &str) -> Option<Kind> {
+        let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
+        let is = |list: &str| list.split(';').any(|p| p.trim_start_matches("*.") == ext);
+        if ext == "gif" {
+            Some(Kind::Gif)
+        } else if is(PICTURES) {
+            Some(Kind::Picture)
+        } else if is(FILMS) {
+            Some(Kind::Film)
+        } else {
+            None
+        }
+    }
+}
+
+/// Pictures a second a film or GIF may have on the screen, at most.
+pub const SPEEDS: [u32; 5] = [5, 10, 15, 24, 30];
+
+/// What is behind the gadgets.
 #[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Backdrop {
+    /// A picture, GIF or film; empty: the color alone.
+    pub file: String,
+    /// `0xRRGGBB`: the screen without a file, and the bars beside a picture that fits.
+    pub color: u32,
+    pub fit: Fit,
+    /// How much darker the picture is made, in percent (0 to 90), so gadgets stay readable.
+    pub dim: u32,
+    /// Pictures a second of a film or GIF, at most.
+    pub fps: u32,
+    /// A film or GIF begins again at its end; else it stays on its last picture.
+    pub looped: bool,
+}
+
+impl Default for Backdrop {
+    fn default() -> Self {
+        Self {
+            file: String::new(),
+            color: 0,
+            fit: Fit::Fill,
+            dim: 0,
+            fps: 15,
+            looped: true,
+        }
+    }
+}
+
+impl Backdrop {
+    /// What the file is; `None` without one.
+    pub fn kind(&self) -> Option<Kind> {
+        (!self.file.is_empty())
+            .then(|| Kind::of(&self.file))
+            .flatten()
+    }
+}
+
+/// Where a picture of `src` pixels goes on a screen of `dst` ([`fit`], pure).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Fitted {
+    /// The size the whole picture is scaled to.
+    pub scaled: (u32, u32),
+    /// The part of the scaled picture that is seen: x, y, width, height.
+    pub crop: (u32, u32, u32, u32),
+    /// Where that part's top left corner is on the screen.
+    pub at: (u32, u32),
+}
+
+/// How a picture of `src` pixels fills a screen of `dst` ones.
+pub fn fit(src: (u32, u32), dst: (u32, u32), how: Fit) -> Fitted {
+    let (sw, sh) = (f64::from(src.0.max(1)), f64::from(src.1.max(1)));
+    let (dw, dh) = (dst.0.max(1), dst.1.max(1));
+    let round = |v: f64| (v.round() as u32).max(1);
+    match how {
+        Fit::Stretch => Fitted {
+            scaled: (dw, dh),
+            crop: (0, 0, dw, dh),
+            at: (0, 0),
+        },
+        Fit::Fill => {
+            let s = (f64::from(dw) / sw).max(f64::from(dh) / sh);
+            let (w, h) = (round(sw * s).max(dw), round(sh * s).max(dh));
+            Fitted {
+                scaled: (w, h),
+                crop: ((w - dw) / 2, (h - dh) / 2, dw, dh),
+                at: (0, 0),
+            }
+        }
+        Fit::Fit => {
+            let s = (f64::from(dw) / sw).min(f64::from(dh) / sh);
+            let (w, h) = (round(sw * s).min(dw), round(sh * s).min(dh));
+            Fitted {
+                scaled: (w, h),
+                crop: (0, 0, w, h),
+                at: ((dw - w) / 2, (dh - h) / 2),
+            }
+        }
+    }
+}
+
+/// One screen's settings.
+#[derive(Clone, PartialEq, Debug)]
 pub struct Screen {
     /// Its serial number, which tells it from others.
     pub serial: String,
@@ -97,6 +383,13 @@ pub struct Screen {
     pub layout: Layout,
     /// Keys of [`CHOICES`], left to right.
     pub gadgets: Vec<String>,
+    /// Where each of them is, when the user put them somewhere; empty (or not one for each):
+    /// where [`Screen::layout`] puts them.
+    pub places: Vec<Place>,
+    pub backdrop: Backdrop,
+    /// Gadgets stay on it while the PC is locked or the displays sleep (less often); off:
+    /// it shows its own logo then.
+    pub keep: bool,
 }
 
 impl Screen {
@@ -114,7 +407,41 @@ impl Screen {
             gadgets: ["time:thin", "cpu", "gpu", "memory"]
                 .map(String::from)
                 .into(),
+            places: Vec::new(),
+            backdrop: Backdrop::default(),
+            keep: true,
         }
+    }
+
+    /// Whether the user put the gadgets where they are.
+    pub fn placed_by_hand(&self) -> bool {
+        !self.places.is_empty() && self.places.len() == self.gadgets.len()
+    }
+
+    /// Where gadgets of these natural sizes go on the screen of `size` pixels (upright, as
+    /// the user sees it): top left corner and scale of each.
+    pub fn where_they_go(&self, sizes: &[(f32, f32)], size: (f32, f32)) -> Vec<(f32, f32, f32)> {
+        if self.placed_by_hand() && self.places.len() == sizes.len() {
+            self.places
+                .iter()
+                .zip(sizes)
+                .map(|(p, s)| p.fitted(*s, size))
+                .collect()
+        } else {
+            places(sizes, self.layout, size)
+        }
+    }
+
+    /// The boxes the gadgets of these sizes have now, also when the layout puts them.
+    pub fn boxes(&self, sizes: &[(f32, f32)], size: (f32, f32)) -> Vec<Place> {
+        if self.placed_by_hand() {
+            return self.places.clone();
+        }
+        let at = places(sizes, self.layout, size);
+        at.iter()
+            .zip(sizes)
+            .map(|((x, y, s), (w, h))| Place::of((*x, *y, w * s, h * s), size))
+            .collect()
     }
 
     fn set(&mut self, key: &str, v: &str) {
@@ -144,6 +471,32 @@ impl Screen {
                 let found = Layout::ALL.iter().find(|l| l.1 == v);
                 self.layout = found.map_or(self.layout, |l| l.0);
             }
+            "places" => {
+                let all: Option<Vec<Place>> = v
+                    .split(',')
+                    .filter(|p| !p.trim().is_empty())
+                    .map(Place::parse)
+                    .collect();
+                self.places = all.unwrap_or_default();
+                self.places.truncate(MOST_GADGETS);
+            }
+            "keep" => self.keep = flag(self.keep),
+            "background" => self.backdrop.file = v.into(),
+            "color" => {
+                let hex = v.trim_start_matches('#');
+                if hex.len() == 6
+                    && let Ok(c) = u32::from_str_radix(hex, 16)
+                {
+                    self.backdrop.color = c;
+                }
+            }
+            "fit" => {
+                let found = Fit::ALL.iter().find(|f| f.1 == v);
+                self.backdrop.fit = found.map_or(self.backdrop.fit, |f| f.0);
+            }
+            "dim" => self.backdrop.dim = number(self.backdrop.dim, 0, 90),
+            "fps" => self.backdrop.fps = number(self.backdrop.fps, 1, 30),
+            "loop" => self.backdrop.looped = flag(self.backdrop.looped),
             "gadgets" => {
                 self.gadgets = v
                     .split(',')
@@ -160,10 +513,13 @@ impl Screen {
     fn to_text(&self) -> String {
         let s = &self.serial;
         let turn = self.turn.map_or("auto".to_string(), |d| d.to_string());
+        let places: Vec<String> = self.places.iter().map(|p| p.to_text()).collect();
+        let b = &self.backdrop;
         format!(
             "{s}.on = {}\n{s}.turn = {turn}\n{s}.short = {}\n{s}.brightness = {}\n\
              {s}.quality = {}\n{s}.rate = {}\n{s}.resend = {}\n{s}.layout = {}\n\
-             {s}.gadgets = {}\n",
+             {s}.gadgets = {}\n{s}.places = {}\n{s}.keep = {}\n{s}.background = {}\n\
+             {s}.color = {:06x}\n{s}.fit = {}\n{s}.dim = {}\n{s}.fps = {}\n{s}.loop = {}\n",
             self.on,
             self.short,
             self.brightness,
@@ -172,15 +528,29 @@ impl Screen {
             self.resend,
             self.layout.key(),
             self.gadgets.join(", "),
+            places.join(", "),
+            self.keep,
+            b.file.replace(['\r', '\n'], ""),
+            b.color & 0xFF_FFFF,
+            b.fit.key(),
+            b.dim,
+            b.fps,
+            b.looped,
         )
     }
 }
 
 /// The settings of every screen that was set up.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Debug, Default)]
 pub struct UsbScreens {
     pub screens: Vec<Screen>,
+    /// Gadgets are drawn from the PC's start, before anyone signed in (a scheduled task of
+    /// Windows' runs a copy of the program that draws, as the system).
+    pub before_sign_in: bool,
 }
+
+/// The line of [`UsbScreens::before_sign_in`].
+const BEFORE_SIGN_IN: &str = "before_sign_in";
 
 /// Whether a serial number can be a key: no separators of the file in it.
 fn fits(serial: &str) -> bool {
@@ -208,6 +578,10 @@ impl UsbScreens {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
+            if k.trim() == BEFORE_SIGN_IN {
+                all.before_sign_in = v.trim() == "true";
+                continue;
+            }
             let Some((serial, key)) = k.trim().rsplit_once('.') else {
                 continue;
             };
@@ -220,7 +594,12 @@ impl UsbScreens {
     }
 
     pub fn to_text(&self) -> String {
-        self.screens.iter().map(Screen::to_text).collect()
+        let mut t = String::new();
+        if self.before_sign_in {
+            t.push_str(&format!("{BEFORE_SIGN_IN} = true\n"));
+        }
+        t.extend(self.screens.iter().map(Screen::to_text));
+        t
     }
 
     pub fn load() -> Self {
@@ -277,6 +656,9 @@ pub struct Seen {
     pub status: String,
     /// Whether `status` is bad news.
     pub trouble: bool,
+    /// Its size in pixels, as built in (before it is turned); 0 while unknown.
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Everything [`Seen`].
@@ -312,6 +694,8 @@ impl State {
                 }
                 "status" => s.status = v.into(),
                 "trouble" => s.trouble = v == "true",
+                "width" => s.width = v.parse().unwrap_or(0).min(8192),
+                "height" => s.height = v.parse().unwrap_or(0).min(8192),
                 _ => {}
             }
         }
@@ -325,11 +709,14 @@ impl State {
             .map(|s| {
                 let k = &s.serial;
                 format!(
-                    "{k}.name = {}\n{k}.turn = {}\n{k}.status = {}\n{k}.trouble = {}\n",
+                    "{k}.name = {}\n{k}.turn = {}\n{k}.status = {}\n{k}.trouble = {}\n\
+                     {k}.width = {}\n{k}.height = {}\n",
                     one_line(&s.name),
                     s.turn,
                     one_line(&s.status),
-                    s.trouble
+                    s.trouble,
+                    s.width,
+                    s.height,
                 )
             })
             .collect()
@@ -424,12 +811,209 @@ mod tests {
         s.turn = 180;
         s.status = "In use by another app\r\n(close it)".into();
         s.trouble = true;
+        (s.width, s.height) = (1920, 462);
         let name = s.name.clone();
         let back = State::parse(&st.to_text());
         let b = back.get("202551DDCA23").unwrap();
-        assert_eq!((b.turn, b.trouble), (180, true));
+        assert_eq!(
+            (b.turn, b.trouble, b.width, b.height),
+            (180, true, 1920, 462)
+        );
         assert_eq!(b.status, "In use by another app  (close it)");
         assert_eq!(b.name, name);
+    }
+
+    #[test]
+    fn places_and_backgrounds_go_round() {
+        let mut all = UsbScreens {
+            before_sign_in: true,
+            ..Default::default()
+        };
+        let s = all.get_mut("A1");
+        s.gadgets = vec!["clock".into(), "cpu".into()];
+        s.places = vec![
+            Place {
+                x: 0.0,
+                y: 0.1,
+                w: 0.25,
+                h: 0.8,
+            },
+            Place {
+                x: 0.5,
+                y: 0.0,
+                w: 0.5,
+                h: 1.0,
+            },
+        ];
+        s.keep = false;
+        s.backdrop = Backdrop {
+            file: r"C:\Users\me\Videos\rain = calm.mp4".into(),
+            color: 0x12ab34,
+            fit: Fit::Fit,
+            dim: 40,
+            fps: 24,
+            looped: false,
+        };
+        let back = UsbScreens::parse(&all.to_text());
+        assert_eq!(back, all);
+        assert!(back.get("A1").placed_by_hand());
+        assert_eq!(back.get("A1").backdrop.kind(), Some(Kind::Film));
+        // Not every gadget has a place: the layout puts them all.
+        let mut s = back.get("A1");
+        s.gadgets.push("gpu".into());
+        assert!(!s.placed_by_hand());
+        assert!(!UsbScreens::parse("A1.on = true").before_sign_in);
+    }
+
+    #[test]
+    fn damaged_places_and_backgrounds_fall_back() {
+        let text = "A.places = 0.1 0.1 0.2\nB.places = 0.1 0.1 0.2 0.2, x y z w\n\
+                    C.places = -3 2 5 0, 0.5 0.5 0.6 0.6\nD.places = NaN 0 0.1 0.1\n\
+                    E.color = 12345\nE.fit = cover\nE.dim = 95\nE.fps = 0\nE.loop = 2\n\
+                    F.color = #FFeE01\n";
+        let all = UsbScreens::parse(text);
+        assert!(all.get("A").places.is_empty());
+        assert!(all.get("B").places.is_empty());
+        assert!(all.get("D").places.is_empty());
+        // Kept within the screen and no smaller than the least.
+        let c = all.get("C").places;
+        assert_eq!(c.len(), 2);
+        for p in &c {
+            assert!(p.x >= 0.0 && p.y >= 0.0 && p.x + p.w <= 1.0001 && p.y + p.h <= 1.0001);
+            assert!(p.w >= LEAST_PART && p.h >= LEAST_PART);
+        }
+        let e = all.get("E").backdrop;
+        assert_eq!(
+            (e.color, e.fit, e.dim, e.fps, e.looped),
+            (0, Fit::Fill, 90, 1, true)
+        );
+        assert_eq!(all.get("F").backdrop.color, 0xFFEE01);
+        assert_eq!(all.get("F").backdrop.kind(), None);
+    }
+
+    #[test]
+    fn kinds_by_name() {
+        assert_eq!(Kind::of(r"C:\a\b.JPG"), Some(Kind::Picture));
+        assert_eq!(Kind::of("x.webp"), Some(Kind::Picture));
+        assert_eq!(Kind::of("x.gif"), Some(Kind::Gif));
+        assert_eq!(Kind::of("x.MKV"), Some(Kind::Film));
+        assert_eq!(Kind::of("x.txt"), None);
+        assert_eq!(Kind::of("noname"), None);
+        assert_eq!(Kind::of(r"C:\a.b\c"), None);
+    }
+
+    #[test]
+    fn backgrounds_fill_fit_and_stretch() {
+        // A film of 16:9 on the 9.16" bar.
+        let f = fit((1920, 1080), (1920, 462), Fit::Fill);
+        assert_eq!(f.scaled, (1920, 1080));
+        assert_eq!(f.crop, (0, 309, 1920, 462));
+        assert_eq!(f.at, (0, 0));
+        let f = fit((1920, 1080), (1920, 462), Fit::Fit);
+        assert_eq!(f.scaled, (821, 462));
+        assert_eq!(f.crop, (0, 0, 821, 462));
+        assert_eq!(f.at, (549, 0));
+        let f = fit((640, 480), (1920, 462), Fit::Stretch);
+        assert_eq!(
+            (f.scaled, f.crop, f.at),
+            ((1920, 462), (0, 0, 1920, 462), (0, 0))
+        );
+        // Small pictures are made larger; a portrait one on a round screen.
+        let f = fit((100, 50), (480, 480), Fit::Fill);
+        assert_eq!((f.scaled, f.crop), ((960, 480), (240, 0, 480, 480)));
+        let f = fit((1080, 1920), (480, 480), Fit::Fit);
+        assert_eq!((f.scaled, f.at), ((270, 480), (105, 0)));
+        // Nothing, or odd sizes, are no trouble.
+        for how in [Fit::Fill, Fit::Fit, Fit::Stretch] {
+            for (src, dst) in [
+                ((0, 0), (1920, 462)),
+                ((1, 10000), (320, 240)),
+                ((5, 5), (0, 0)),
+            ] {
+                let f = fit(src, dst, how);
+                let (dw, dh) = (dst.0.max(1), dst.1.max(1));
+                assert!(f.crop.0 + f.crop.2 <= f.scaled.0 && f.crop.1 + f.crop.3 <= f.scaled.1);
+                assert!(
+                    f.at.0 + f.crop.2 <= dw && f.at.1 + f.crop.3 <= dh,
+                    "{how:?} {src:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gadgets_go_in_their_boxes() {
+        let size = (1920.0, 462.0);
+        let p = Place {
+            x: 0.5,
+            y: 0.0,
+            w: 0.25,
+            h: 1.0,
+        };
+        // A wide gadget in a tall box: as wide as the box, in the middle of it.
+        let (x, y, s) = p.fitted((200.0, 100.0), size);
+        assert!((s - 2.4).abs() < 0.001);
+        assert!((x - 960.0).abs() < 0.01 && (y - (462.0 - 240.0) / 2.0).abs() < 0.01);
+        // The boxes the layout gives are where the gadgets are: one goes into the other.
+        let mut cfg = Screen::new("x");
+        cfg.gadgets = vec!["clock".into(), "cpu".into()];
+        let sizes = [(130.0, 130.0), (220.0, 90.0)];
+        let auto = cfg.where_they_go(&sizes, size);
+        cfg.places = cfg.boxes(&sizes, size);
+        assert!(cfg.placed_by_hand());
+        let by_hand = cfg.where_they_go(&sizes, size);
+        for (a, b) in auto.iter().zip(&by_hand) {
+            assert!((a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.5 && (a.2 - b.2).abs() < 0.01);
+        }
+        // The same places on a screen of another size: still in the same part of it.
+        let other = cfg.where_they_go(&sizes, (1280.0, 480.0));
+        assert!(other[1].0 > 640.0 * 0.9);
+    }
+
+    #[test]
+    fn equal_widths_share_the_strip() {
+        let sizes = [(200.0, 100.0), (100.0, 200.0), (300.0, 300.0)];
+        let p = places(&sizes, Layout::Equal, (1920.0, 462.0));
+        assert_eq!(p.len(), 3);
+        for (i, ((x, y, s), (w, h))) in p.iter().zip(sizes).enumerate() {
+            let part = 640.0 * i as f32;
+            assert!(*x >= part && x + w * s <= part + 640.0 + 0.01, "{i}");
+            assert!(*y >= 0.0 && y + h * s <= 462.0 + 0.01, "{i}");
+            // As large as the part lets it be (within the edge).
+            assert!(
+                w * s > 600.0 - 2.0 * 23.1 - 1.0 || h * s > 462.0 - 2.0 * 23.1 - 1.0,
+                "{i}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_size_side_by_side() {
+        let sizes = [(200.0, 100.0), (100.0, 200.0)];
+        let p = places(&sizes, Layout::Same, (1920.0, 462.0));
+        assert_eq!(p[0].2, p[1].2);
+        // The taller one fills the height, and they don't overlap.
+        assert!((200.0 * p[1].2 - 462.0 * 0.9).abs() < 0.5);
+        assert!(p[0].0 + 200.0 * p[0].2 < p[1].0);
+        // Too many to fit at that height: smaller, still inside.
+        let many = [(300.0, 100.0); 8];
+        let p = places(&many, Layout::Same, (1920.0, 462.0));
+        let end = p.last().map(|q| q.0 + 300.0 * q.2).unwrap();
+        assert!(end <= 1920.0 && p[0].0 >= 0.0);
+    }
+
+    #[test]
+    fn upright_strips_go_down() {
+        let p = places(&[(100.0, 100.0); 2], Layout::Equal, (462.0, 1920.0));
+        assert!(p[1].1 > p[0].1 && (p[0].0 - p[1].0).abs() < 0.01);
+    }
+
+    #[test]
+    fn nothing_and_odd_sizes() {
+        assert!(places(&[], Layout::Equal, (1920.0, 462.0)).is_empty());
+        assert!(places(&[(1.0, 1.0)], Layout::Same, (0.0, 462.0)).is_empty());
+        let p = places(&[(0.0, 0.0)], Layout::Equal, (1920.0, 462.0));
+        assert!(p[0].2 <= MOST_SCALE && p[0].2.is_finite());
     }
 
     #[test]
