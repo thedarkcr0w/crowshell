@@ -531,6 +531,7 @@ mod tests {
             let b = Backdrop {
                 file: film.to_string_lossy().into_owned(),
                 dim: 50,
+                gpu: false,
                 ..Default::default()
             };
             let (back, why) = Back::load(&r, &b, screen, None);

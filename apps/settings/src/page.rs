@@ -935,6 +935,17 @@ impl<S: Source> ListPage<S> {
         self.rows.room(area)
     }
 
+    /// Where every room is that rows left, from the top.
+    pub fn rooms(&self, area: Rect) -> Vec<Rect> {
+        let mut v = Vec::new();
+        self.rows.lay_out(area, |part, r| {
+            if let Part::Room = part {
+                v.push(r);
+            }
+        });
+        v
+    }
+
     /// Drags to `x`, or ends the drag.
     fn drag_to(&mut self, x: Option<f32>) -> Note {
         let (id, value) = self.rows.drag_to(x)?;

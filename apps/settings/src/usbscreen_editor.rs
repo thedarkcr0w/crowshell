@@ -101,7 +101,10 @@ pub fn scaled(p: Place, by: f32) -> Place {
 }
 
 fn overlap(a: &Place, b: &Place) -> bool {
-    a.x < b.x + b.w - 1e-4 && b.x < a.x + a.w - 1e-4 && a.y < b.y + b.h - 1e-4 && b.y < a.y + a.h - 1e-4
+    a.x < b.x + b.w - 1e-4
+        && b.x < a.x + a.w - 1e-4
+        && a.y < b.y + b.h - 1e-4
+        && b.y < a.y + a.h - 1e-4
 }
 
 /// Where a new box of `(w, h)` goes: the first spot, from the top left, along each row, where
@@ -165,7 +168,11 @@ impl Undo {
             places: cfg.places.clone(),
         };
         // A change that changed nothing (a click on a gadget) is not a step.
-        if self.steps.last().is_some_and(|(s, w)| *s == cfg.serial && *w == was) {
+        if self
+            .steps
+            .last()
+            .is_some_and(|(s, w)| *s == cfg.serial && *w == was)
+        {
             return;
         }
         self.steps.push((cfg.serial.clone(), was));
@@ -284,7 +291,10 @@ mod tests {
     fn corners_keep_the_shape() {
         let p = at(0.1, 0.1, 0.2, 0.4);
         let r = resize(p, (0.5, 0.2));
-        assert!(close(r.x, 0.1) && close(r.w, 0.4) && close(r.h, 0.8), "{r:?}");
+        assert!(
+            close(r.x, 0.1) && close(r.w, 0.4) && close(r.h, 0.8),
+            "{r:?}"
+        );
         // Not past the screen's bottom: as large as fits.
         let r = resize(p, (0.9, 0.9));
         assert!(r.y + r.h <= 1.0001 && close(r.h / r.w, 2.0), "{r:?}");

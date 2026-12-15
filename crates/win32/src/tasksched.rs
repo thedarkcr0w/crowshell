@@ -732,6 +732,29 @@ pub fn register_xml(path: &str, xml: &str) -> crate::Result<()> {
     Ok(())
 }
 
+/// Makes a task that runs as the system (`xml` as Windows describes tasks, its principal the
+/// system's), or changes the one of that name. Needs an administrator.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/taskschd/nf-taskschd-itaskfolder-registertask>
+/// (`TASK_LOGON_SERVICE_ACCOUNT`, user "SYSTEM")
+pub fn register_as_system(path: &str, xml: &str) -> crate::Result<()> {
+    use windows::Win32::System::TaskScheduler::TASK_LOGON_SERVICE_ACCOUNT;
+    let no = VARIANT::default();
+    let system = VARIANT::from(BSTR::from("SYSTEM"));
+    // SAFETY: live interfaces; the variants outlive the call: the system, no password.
+    unsafe {
+        service()?.GetFolder(&BSTR::from("\\"))?.RegisterTask(
+            &BSTR::from(path),
+            &BSTR::from(xml),
+            TASK_CREATE_OR_UPDATE.0,
+            &system,
+            &no,
+            TASK_LOGON_SERVICE_ACCOUNT,
+            &no,
+        )?;
+    }
+    Ok(())
+}
+
 pub fn delete(path: &str) -> crate::Result<()> {
     let (folder, name) = path.rsplit_once('\\').unwrap_or(("", path));
     let folder = if folder.is_empty() { "\\" } else { folder };
