@@ -62,10 +62,6 @@ struct Wishes {
 pub struct Shown {
     /// The picture's time.
     pub pts: Option<f64>,
-    pub width: u32,
-    pub height: u32,
-    pub sar: Option<(i32, i32)>,
-    pub on_gpu: bool,
     pub hdr: bool,
 }
 
@@ -404,10 +400,6 @@ fn run(win: Win, state: &State) {
                 let mut shown = lock(&state.shown);
                 *shown = Shown {
                     pts: Some(c.pts),
-                    width: src.width,
-                    height: src.height,
-                    sar: src.sar,
-                    on_gpu: c.frame.on_gpu(),
                     hdr: c.frame.colors().transfer == crow_render::ffmpeg::color::AVCOL_TRC_SMPTE2084
                         || c.frame.colors().transfer == crow_render::ffmpeg::color::AVCOL_TRC_ARIB_STD_B67,
                 };

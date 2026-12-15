@@ -200,9 +200,10 @@ fn mp4_with_mpeg4_and_flac() {
     d.flush();
     let mut f = Frame::new().unwrap();
     loop {
-        let p = input.read().unwrap().unwrap();
-        if p.stream() == 0 {
-            d.send(Some(&p)).unwrap();
+        // Frame threads give their first picture late: at the end, what is left.
+        let p = input.read().unwrap();
+        if p.as_ref().is_none_or(|p| p.stream() == 0) {
+            d.send(p.as_ref()).unwrap();
             if d.receive(&mut f).unwrap() == Got::Frame {
                 break;
             }

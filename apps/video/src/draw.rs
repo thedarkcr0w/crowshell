@@ -39,8 +39,11 @@ impl Video {
                 ui.text(&playlist::name(url), &st.body, Rect::new(90.0, 6.0, room, 32.0), MUTED);
             }
         }
-        // Around the picture, and where none is.
-        ui.c.fill_rect(pic, Color::rgba(0, 0, 0, 1.0));
+        // Dark around the picture; the window's own glass where nothing plays.
+        let film = self.engine.is_some() || self.still.is_some();
+        if film {
+            ui.c.fill_rect(pic, Color::rgba(0, 0, 0, 1.0));
+        }
         ui.hit(pic, PICTURE);
         let live = self.live();
         if let Some(win) = self.win {
@@ -52,7 +55,6 @@ impl Video {
                 s.place(at);
             }
         }
-        let film = self.engine.is_some() || self.still.is_some();
         if !live {
             match (&self.still, film) {
                 (Some(_), _) => self.draw_still(ui, pic),
@@ -354,7 +356,7 @@ impl Video {
         // From the right.
         let mut rx = bar.right() - 16.0;
         let full = self.full.is_some();
-        let mut icon = |ui: &mut Ui<'_, '_>, glyph: char, id: Id, on: bool, rx: &mut f32| {
+        let icon = |ui: &mut Ui<'_, '_>, glyph: char, id: Id, on: bool, rx: &mut f32| {
             *rx -= 36.0;
             if *rx < begin {
                 return;

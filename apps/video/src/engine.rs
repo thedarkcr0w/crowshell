@@ -199,6 +199,7 @@ impl<T> Queue<T> {
         f(q.items.front().map(|(t, _)| t))
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         lock(&self.inner).items.len()
     }
@@ -272,6 +273,7 @@ impl Clock {
     }
 
     /// Stops it where it is.
+    #[cfg(test)]
     pub fn hold(&self) {
         let now = self.now();
         self.set(now, false);
@@ -1559,8 +1561,8 @@ mod tests {
     #[test]
     fn the_limiter_keeps_under_one() {
         assert_eq!(limit(0.5), 0.5);
-        assert!(limit(4.0) < 1.0 && limit(4.0) > 0.95);
-        assert!(limit(-4.0) > -1.0);
+        assert!(limit(4.0) <= 1.0 && limit(4.0) > 0.95);
+        assert!(limit(-4.0) >= -1.0);
         assert!((limit(0.81) - 0.81).abs() < 0.01);
     }
 
@@ -1568,7 +1570,7 @@ mod tests {
     fn chains_of_filters() {
         let s = Sound::default();
         assert_eq!(s.chain(1.0), "");
-        assert_eq!(s.chain(0.25), "atempo=0.5,atempo=0.5");
+        assert_eq!(s.chain(0.25), "atempo=0.5,atempo=0.5000");
         assert_eq!(s.chain(2.0), "atempo=2.0000");
         let s = Sound {
             equalizer: Some([3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.0]),

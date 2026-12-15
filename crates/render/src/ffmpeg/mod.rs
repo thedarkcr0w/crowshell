@@ -559,10 +559,6 @@ impl Input {
             }
         })
     }
-
-    pub(crate) fn raw(&self) -> *mut AVFormatContext {
-        self.ctx
-    }
 }
 
 impl Drop for Input {

@@ -32,6 +32,7 @@ pub fn is_film(p: &Path) -> bool {
     FILMS.contains(&ext(p).as_str())
 }
 
+#[cfg(test)]
 pub fn is_playable(p: &Path) -> bool {
     let e = ext(p);
     FILMS.contains(&e.as_str()) || SOUNDS.contains(&e.as_str())

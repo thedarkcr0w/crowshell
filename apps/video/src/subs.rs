@@ -78,7 +78,8 @@ impl Subs {
         }
     }
 
-    /// The text shown at a time (for snapshots of the window).
+    /// The subtitles shown at a time.
+    #[cfg(test)]
     pub fn at(&self, t: f64) -> Vec<usize> {
         (0..self.list.len())
             .filter(|&i| self.list[i].start <= t && t < self.end(i))

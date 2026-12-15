@@ -68,7 +68,7 @@ use crow_win32::transport::{self, Press, Transport};
 use crow_win32::{Hwnd, Placement, Win, console, dpi, filesapp, power};
 
 use engine::{Deinterlace, Engine, Event, Opened, Sound, Wish};
-use layout::{ASPECTS, Aspect, CROPS, Source, View, ZOOMS, Zoom};
+use layout::{ASPECTS, CROPS, Source, View, ZOOMS};
 use playlist::Playlist;
 use screen::{ScreenView, Timed};
 use store::{Positions, Repeat, Settings};
@@ -178,7 +178,6 @@ const P_CLEAR_RECENT: usize = 35;
 const P_SUB_OFF: usize = 36;
 const P_REMAINING: usize = 37;
 const P_RESUME: usize = 38;
-const P_REMOVE: usize = 39;
 const P_FROM_START: usize = 40;
 const P_AUDIO_TRACK: usize = 1000;
 const P_SUB_TRACK: usize = 2000;
@@ -1218,7 +1217,8 @@ impl Video {
 
     /// The controls are seen over the picture.
     fn controls_seen(&self) -> bool {
-        self.controls || !self.playing() || self.drag.is_some()
+        let paused = !self.playing() && self.still.is_none();
+        self.controls || paused || self.drag.is_some()
     }
 
     // --- Taskbar and media keys -------------------------------------------------------------
@@ -2232,6 +2232,19 @@ impl App for Video {
                 false
             }
             Ev::End => {
+                if std::env::var_os("CROWSHELL_DEBUG").is_some()
+                    && let Some(e) = &self.engine
+                {
+                    let s = &e.shared;
+                    eprintln!(
+                        "at {:.2} s: {} pictures shown, {} dropped, drawn {} times, on the card: {}",
+                        s.clock.now(),
+                        s.shown.load(Relaxed),
+                        s.dropped.load(Relaxed),
+                        self.screen.as_ref().map_or(0, ScreenView::frames),
+                        s.on_gpu.load(Relaxed)
+                    );
+                }
                 self.remember();
                 self.close_film();
                 power::keep_display_on(false);
