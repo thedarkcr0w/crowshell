@@ -1341,6 +1341,8 @@ impl UsbScreenPage {
     fn gadget_at(&self, area: Rect, x: f32, y: f32) -> Option<(usize, bool)> {
         let shown = self.shown(area)?;
         let rows = &self.list.source;
+        // Not before they are seen, and their sizes known.
+        rows.drawn.as_ref()?.palette.as_ref()?;
         let cfg = rows.cfg()?;
         let boxes = rows.boxes(&cfg);
         if let Some(i) = rows.edit.selected
