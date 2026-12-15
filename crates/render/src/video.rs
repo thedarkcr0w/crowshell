@@ -1316,6 +1316,69 @@ mod tests {
         assert!(w.iter().all(|v| (v - 1.0).abs() < 0.01), "{w:?}");
     }
 
+    /// A gray picture of ten bits in PQ (HDR10), `code` its luma (limited range).
+    fn pq_gray(code: u16) -> Option<Frame> {
+        use crate::ffmpeg::*;
+        let a = api().ok()?;
+        let f = Frame::new().ok()?;
+        // SAFETY: our own frame, given a buffer of its size and format, filled row by row.
+        unsafe {
+            let g = f.0;
+            (*g).width = 16;
+            (*g).height = 16;
+            (*g).format = AV_PIX_FMT_YUV420P10LE;
+            (*g).color_trc = AVCOL_TRC_SMPTE2084;
+            (*g).color_primaries = AVCOL_PRI_BT2020;
+            (*g).colorspace = AVCOL_SPC_BT2020_NCL;
+            (*g).color_range = AVCOL_RANGE_MPEG;
+            if (a.av_frame_get_buffer)(g, 0) < 0 {
+                return None;
+            }
+            for (plane, value, rows) in [(0, code, 16), (1, 512, 8), (2, 512, 8)] {
+                for y in 0..rows {
+                    let row = (*g).data[plane].add(y * (*g).linesize[plane] as usize).cast::<u16>();
+                    for x in 0..16 / if plane == 0 { 1 } else { 2 } {
+                        *row.add(x) = value;
+                    }
+                }
+            }
+        }
+        Some(f)
+    }
+
+    /// HDR10 is tone-mapped: darker stays darker, nothing past white, its peak is white.
+    #[test]
+    fn hdr_comes_out_in_order() {
+        let Some(dark) = pq_gray(64) else {
+            eprintln!("skipped: no FFmpeg");
+            return;
+        };
+        let Ok(dev) = VideoDevice::new() else { return };
+        let mut s = Screen::new(&dev, None).unwrap();
+        let nits = |n: f32| {
+            // PQ of `n` nits, as ten bits of limited range.
+            let y = (n / 10_000.0).powf(0.159_301_76);
+            let e = ((0.835_937_5 + 18.851_563 * y) / (1.0 + 18.6875 * y)).powf(78.84375);
+            (64.0 + e * 876.0).round() as u16
+        };
+        let look = Look::default();
+        let level = |s: &mut Screen, code: u16| {
+            let f = pq_gray(code).unwrap();
+            let p = s.picture(&f, &look, (16, 16)).unwrap();
+            p.data[8 * 64 + 8 * 4 + 1]
+        };
+        let black = level(&mut s, 64);
+        let _ = dark;
+        let hundred = level(&mut s, nits(100.0));
+        let white = level(&mut s, nits(203.0));
+        let peak = level(&mut s, nits(1000.0));
+        let over = level(&mut s, nits(4000.0));
+        assert!(black < 4, "{black}");
+        assert!(black < hundred && hundred < white && white < peak, "{hundred} {white} {peak}");
+        assert!(peak >= 250 && over >= 250, "{peak} {over}");
+        assert!((150..250).contains(&hundred), "{hundred}");
+    }
+
     #[test]
     fn turning_and_mirroring() {
         let mut look = Look::default();

@@ -446,6 +446,8 @@ impl Video {
             && self.engine.is_some()
             && self.opened.as_ref().is_none_or(|o| o.video.is_some())
             && self.error.is_none()
+            // The address is typed over the window.
+            && self.url.is_none()
     }
 
     fn wish(&self, start: f64) -> Wish {
