@@ -227,7 +227,11 @@ impl Rows {
                 }
                 None => "Size known once it answers".into(),
             };
-            let mut sub = format!("{size} \u{b7} USB {ids} \u{b7} {}", s.serial);
+            // The ids of one that is not connected are not known (it was set up as one).
+            let mut sub = match &s.found {
+                Some(_) => format!("{size} \u{b7} USB {ids} \u{b7} {}", s.serial),
+                None => format!("{size} \u{b7} {}", s.serial),
+            };
             let untested = match answered {
                 Some(x) => x.untested,
                 None => s.found.as_ref().is_some_and(Found::untested),
