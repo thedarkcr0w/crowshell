@@ -75,6 +75,11 @@
 //! crowshell-settings --fans-off         # gives every fan back to the BIOS and the driver
 //! crowshell-settings --fans-list        # prints the fans and temperatures; only reads
 //! crowshell-settings --snapshot out.png # render offscreen (CROWSHELL_SNAPSHOT_SECTION=wifi)
+//! crowshell-settings --check-updates    # no window: asks GitHub for a newer CrowShell when the
+//!                                       # daily check is on and due, and tells the dock (the
+//!                                       # dock starts it; `updater`)
+//! crowshell-settings --install-update <package> <log>  # no window: runs the package's
+//!                                       # install.ps1 (started through WMI by About)
 //! ```
 
 #![forbid(unsafe_code)]
@@ -175,6 +180,7 @@ mod tools_page;
 mod trouble_page;
 mod typing_page;
 mod update_page;
+mod updater;
 mod usbscreen_boot;
 mod usbscreen_editor;
 mod usbscreen_page;
@@ -839,7 +845,7 @@ impl Model {
             SEC_UPDATE => list(r, update_page::UpdatePage::new(win)),
             SEC_BACKGROUND => list(r, background_page::BackgroundPage::new(win)),
             SEC_DOCK => list(r, dock_page::DockPage::new()),
-            SEC_ABOUT => list(r, about_page::AboutPage),
+            SEC_ABOUT => list(r, about_page::AboutPage::new(win)),
             SEC_COMPUTER => list(r, computer_page::ComputerPage::new(win)),
             SEC_BACKUP => list(r, backup_page::BackupPage::new(win)),
             SEC_RECOVERY => list(r, recovery_page::RecoveryPage::new(win)),
@@ -2001,6 +2007,12 @@ fn main() -> ExitCode {
         [flag, pipe] if flag == crow_win32::errand::ARGUMENT => {
             std::process::exit(errands::serve(pipe) as i32);
         }
+        [flag] if flag == updater::CHECK_FLAG => {
+            std::process::exit(updater::daily_command() as i32)
+        }
+        [flag, root, log] if flag == updater::INSTALL_FLAG => {
+            std::process::exit(updater::install_command(root, log) as i32);
+        }
         [flag, ids] if flag == "--install-updates" => {
             std::process::exit(update_page::command(ids) as i32);
         }
@@ -2263,6 +2275,18 @@ fn snapshot(path: &str) -> crow_win32::Result<()> {
             Some("Neighbor 5G"),
         );
         m.page = Some((SEC_WIFI, Box::new(page::ListPage::new(&m.renderer, p)?)));
+    }
+    // CROWSHELL_SNAPSHOT_UPDATE=idle, checking, newer, current, none, private, limited,
+    // offline, noasset, nosum, downloading, installing, failed or daily: About's updates in
+    // that state (nothing is asked of GitHub).
+    if let Ok(state) = std::env::var("CROWSHELL_SNAPSHOT_UPDATE") {
+        let mut source = about_page::AboutPage::new(None);
+        source.demo(&state);
+        m.section = SEC_ABOUT;
+        m.page = Some((
+            SEC_ABOUT,
+            Box::new(page::ListPage::new(&m.renderer, source)?),
+        ));
     }
     // CROWSHELL_SNAPSHOT_VPN_DEMO: made-up connections, one being added.
     if std::env::var_os("CROWSHELL_SNAPSHOT_VPN_DEMO").is_some() {

@@ -437,6 +437,12 @@ const THINGS: &[(&str, &str, usize)] = &[
     ("Remember window locations", "monitor unplugged back display positions", SEC_MULTITASK),
     ("Title bar drag", "shake arrange windows maximize docking", SEC_MULTITASK),
     ("CrowShell version", "about", SEC_ABOUT),
+    (
+        "Update CrowShell",
+        "check for updates new version github release download install upgrade",
+        SEC_ABOUT,
+    ),
+    ("Check for CrowShell updates daily", "once a day automatic pre-releases beta", SEC_ABOUT),
     ("Report an issue", "bug problem feedback github about", SEC_ABOUT),
     ("Support CrowShell", "ko-fi kofi donate author copyright license", SEC_ABOUT),
 ];
@@ -454,6 +460,8 @@ pub struct Found {
 /// the first that is there. (Section, the thing, what it is called there.)
 #[rustfmt::skip]
 const THERE: &[(usize, &str, &[&str])] = &[
+    (SEC_ABOUT, "Update CrowShell", &["Updates"]),
+    (SEC_ABOUT, "Check for CrowShell updates daily", &["Check once a day"]),
     (SEC_DOCK, "Start at sign-in", &["Start CrowShell when I sign in"]),
     (SEC_DOCK, "Taskbar", &["Replace the Windows taskbar"]),
     (SEC_DOCK, "Replace Windows' shell", &["Replace all of Windows' shell"]),
