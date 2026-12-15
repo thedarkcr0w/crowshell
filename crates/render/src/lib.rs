@@ -24,6 +24,7 @@ mod edited;
 mod ellipsis;
 mod fontfile;
 mod fonts;
+pub mod ffmpeg;
 mod frames;
 #[cfg(test)]
 #[path = "../../../build/fuzz.rs"]
@@ -46,6 +47,7 @@ pub mod stage;
 mod surface;
 mod target;
 mod text;
+pub mod video;
 
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};

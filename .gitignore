@@ -8,3 +8,6 @@
 
 # Agents' working copies
 /.claude/worktrees/
+
+# FFmpeg's DLLs and headers (scripts\get-ffmpeg.ps1)
+/vendor/
