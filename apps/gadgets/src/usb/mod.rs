@@ -427,6 +427,7 @@ impl Host {
         let all = self.settings();
         let mut strips = std::mem::take(&mut self.strips);
         strips.retain(|s| all.get(&s.cfg.serial).on);
+        let mut told = false;
         for s in &mut strips {
             let cfg = all.get(&s.cfg.serial);
             let refill = cfg.gadgets != s.cfg.gadgets;
@@ -438,10 +439,23 @@ impl Host {
             s.all = true;
             if refill {
                 self.fill(win, s);
+                // What Settings says it shows: the gadgets there are now, not those it began with.
+                let seen = self.state.get_mut(&s.cfg.serial);
+                if !seen.trouble && seen.status.starts_with("Showing ") {
+                    let now = showing(s.pieces.len());
+                    told |= seen.status != now;
+                    seen.status = now;
+                }
             }
             win.post(COMPOSE, s.key, 0);
         }
         self.strips = strips;
+        if told
+            && self.mode != Mode::Boot
+            && let Err(e) = self.state.save()
+        {
+            eprintln!("USB screens' state not kept: {e}");
+        }
         for cfg in all.screens.iter().filter(|c| c.on) {
             if !self.strips.iter().any(|s| s.cfg.serial == cfg.serial) {
                 self.add(win, cfg.clone());
@@ -674,10 +688,9 @@ impl Host {
                     }
                 }
                 Said::Showing => {
-                    seen.status = match (&self.mode, count) {
-                        (Mode::Test(_), _) => "Showing the test picture".into(),
-                        (_, 1) => "Showing 1 gadget".into(),
-                        (_, n) => format!("Showing {n} gadgets"),
+                    seen.status = match self.mode {
+                        Mode::Test(_) => "Showing the test picture".into(),
+                        _ => showing(count),
                     };
                     seen.trouble = false;
                 }
@@ -1117,6 +1130,14 @@ fn pieces_of_all(kit: &Kit, keys: &[String]) -> Vec<(String, Option<Box<dyn Gadg
             (k.clone(), g)
         })
         .collect()
+}
+
+/// What Settings says a screen shows.
+fn showing(gadgets: usize) -> String {
+    match gadgets {
+        1 => "Showing 1 gadget".into(),
+        n => format!("Showing {n} gadgets"),
+    }
 }
 
 #[cfg(test)]
