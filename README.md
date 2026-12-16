@@ -184,6 +184,16 @@ Win+Shift+C, click anywhere and the color is copied. The editor shows it in ever
 
 Plays what VLC plays, through FFmpeg: MKV, MP4, AVI, TS and the rest, H.264, HEVC, AV1 and VP9 decoded by the graphics card, HDR toned down for an ordinary screen. Subtitles from the film or a file next to it, sound and subtitle delays, speed without the chipmunk voice, a picture over the seek bar, the rest of the folder as a playlist, and it remembers where you stopped. VLC's keys work.
 
+Also in there: volume up to 200 %, frame by frame, A-B loop, crop, zoom, aspect ratio, rotate, deinterlacing, picture and sound adjustments with an equalizer, network streams, snapshots and everything about the file with Ctrl+I. Paused, it uses next to nothing.
+
+### USB screens
+
+Those little screens that go in your case, like Thermalright's Trofeo Vision bar, without Thermalright's app. Put the clock, CPU, GPU, memory and other gadgets on it, drag them around and resize them in Settings with a live preview, and put a picture, a GIF or a video behind them. It turns on with your PC, keeps showing while it's locked, and can even start before you sign in.
+
+It speaks all five ways Thermalright's screens talk over USB, but I've only had my own 9.16" bar to try it on. Screens that show up as a disk are left alone on purpose.
+
+![USB screens in Settings](assets/screenshots/settings-usb-screens.webp)
+
 ### And more
 
 - **Sensors**: more than 300 of them in Tasks, with a minute of history
@@ -213,6 +223,7 @@ Plays what VLC plays, through FFmpeg: MKV, MP4, AVI, TS and the rest, H.264, HEV
 | Magnifier, On-Screen Keyboard, Character Map | **Magnifier, Keyboard, Character map** |
 | Print and scan windows | **Print, Scan** |
 | PowerToys Color Picker | **Colors** |
+| Thermalright's TRCC for its USB screens | **Settings › USB screens** |
 
 <table>
 <tr>
@@ -255,9 +266,12 @@ Windows' shortcuts keep working. These are the useful ones:
 
 ## Install
 
-You need Windows 11 x64, [Rust](https://rustup.rs) and the Visual Studio 2022 Build Tools.
+Download `CrowShell-<version>.zip` from [Releases](https://github.com/thedarkcr0w/crowshell/releases), unpack it anywhere and double-click `Setup.cmd`. Windows will warn you because the programs aren't signed: "More info", then "Run anyway". Later versions come through Settings › About › Check for updates.
+
+To build it yourself you need Windows 11 x64, [Rust](https://rustup.rs) and the Visual Studio 2022 Build Tools. `get-ffmpeg.ps1` fetches the FFmpeg that Video uses (a fixed build, checked against its SHA-256):
 
 ```powershell
+.\scripts\get-ffmpeg.ps1
 cargo build --release
 .\scripts\install.ps1 -NoBuild
 ```
@@ -279,6 +293,8 @@ I'm still working on this every day, and a lot of it is fresh and barely tested.
 - Without Explorer some Store apps won't start.
 - Display scale can only be changed in Windows.
 - Printing and scanning have never met a real printer or scanner.
+- USB screens: only Thermalright's 9.16" bar has been tried. The other models are written from how Thermalright's own app talks to them.
+- Video doesn't send HDR to an HDR screen yet, ASS subtitles show without their styling, and surround sound comes out as stereo.
 - The custom ISO.
 
 Want to know how it's built? [AGENTS.md](AGENTS.md) explains the code. The pictures are from my own PC, drawn by the programs themselves. I have no music on it, so the songs are made up, and so are the sticky notes.
