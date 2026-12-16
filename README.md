@@ -192,6 +192,8 @@ Those little screens that go in your case, like Thermalright's Trofeo Vision bar
 
 It speaks all five ways Thermalright's screens talk over USB, but I've only had my own 9.16" bar to try it on. Screens that show up as a disk are left alone on purpose.
 
+![My Trofeo Vision bar under the graphics card, showing gadgets over a picture](assets/screenshots/usb-screen-photo.webp)
+
 ![USB screens in Settings](assets/screenshots/settings-usb-screens.webp)
 
 ### And more
