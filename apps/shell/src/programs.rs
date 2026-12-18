@@ -90,16 +90,53 @@ fn tidy(tree: &mut Vec<Node>) {
     });
 }
 
-/// The Start menu: everyone's and this user's, as one. Reads the disk.
+/// The Start menu's folders: everyone's and this user's, each the Start menu itself and its
+/// Programs folder.
+const ROOTS: [(Known, Known); 2] = [
+    (Known::CommonStartMenu, Known::CommonPrograms),
+    (Known::StartMenu, Known::Programs),
+];
+
+/// The Start menu: everyone's and this user's, as one. Reads the disk. What installers put
+/// beside the Programs folder (Meta Horizon Link puts its folder there) is listed with what is
+/// in it, as Windows' Start lists it.
 pub fn tree() -> Vec<Node> {
     let mut all = Vec::new();
-    for k in [Known::CommonPrograms, Known::Programs] {
-        if let Some(dir) = files::known_folder(k) {
-            merge(&mut all, read(Path::new(&dir), 0));
+    for (menu, programs) in ROOTS {
+        let programs = files::known_folder(programs).map(PathBuf::from);
+        if let Some(dir) = &programs {
+            merge(&mut all, read(dir, 0));
+        }
+        if let Some(menu) = files::known_folder(menu) {
+            merge(&mut all, beside(Path::new(&menu), programs.as_deref()));
         }
     }
     tidy(&mut all);
     all
+}
+
+/// What is in the Start menu's folder `menu` but not in its Programs folder `programs`.
+fn beside(menu: &Path, programs: Option<&Path>) -> Vec<Node> {
+    let mut out = read(menu, 1);
+    if let Some(name) = programs
+        .filter(|p| p.parent().is_some_and(|up| same_path(up, menu)))
+        .and_then(Path::file_name)
+    {
+        let name = name.to_string_lossy();
+        out.retain(|n| !(n.is_folder() && n.name.eq_ignore_ascii_case(&name)));
+    }
+    out
+}
+
+/// Whether two paths are the same folder, as Windows compares names. (Pure.)
+fn same_path(a: &Path, b: &Path) -> bool {
+    let tidy = |p: &Path| {
+        p.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .to_lowercase()
+    };
+    tidy(a) == tidy(b)
 }
 
 /// Something that is another when a program was installed or removed: the Start menu's folders
@@ -112,14 +149,15 @@ pub fn stamp() -> u64 {
             m.modified().ok().hash(h);
         }
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            if depth < 6 && e.file_type().is_ok_and(|t| t.is_dir()) {
+            if depth < 7 && e.file_type().is_ok_and(|t| t.is_dir()) {
                 look(&e.path(), depth + 1, h);
             }
         }
     }
     let mut h = std::hash::DefaultHasher::new();
-    for k in [Known::CommonPrograms, Known::Programs] {
-        if let Some(dir) = files::known_folder(k) {
+    // The Start menu's folders hold their Programs folders, and what is beside them.
+    for (menu, _) in ROOTS {
+        if let Some(dir) = files::known_folder(menu) {
             look(Path::new(&dir), 0, &mut h);
         }
     }
@@ -373,6 +411,40 @@ impl Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_beside_programs_is_listed_but_not_programs_again() {
+        let menu = std::env::temp_dir().join(format!("crow-start-menu-{}", std::process::id()));
+        let programs = menu.join("Programs");
+        let meta = menu.join("Meta Horizon Link");
+        for d in [&programs, &meta] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for f in [
+            programs.join("Inside.lnk"),
+            meta.join("Meta Horizon Link.lnk"),
+            menu.join("At the top.lnk"),
+            menu.join("desktop.ini"),
+        ] {
+            std::fs::write(f, b"").unwrap();
+        }
+        let mut found = beside(&menu, Some(&programs));
+        tidy(&mut found);
+        let names: Vec<(&str, bool)> = found
+            .iter()
+            .map(|n| (n.name.as_str(), n.is_folder()))
+            .collect();
+        assert_eq!(names, [("At the top", false), ("Meta Horizon Link", true)]);
+        assert_eq!(found[1].children[0].name, "Meta Horizon Link");
+        // Named otherwise, or elsewhere: nothing is left out.
+        let elsewhere = std::env::temp_dir().join("Programs");
+        assert_eq!(beside(&menu, Some(&elsewhere)).len(), 3);
+        assert!(same_path(
+            Path::new("C:\\ProgramData\\Start Menu\\"),
+            Path::new("c:/programdata/start menu")
+        ));
+        std::fs::remove_dir_all(&menu).unwrap();
+    }
 
     fn program(name: &str) -> Node {
         Node {

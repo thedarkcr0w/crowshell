@@ -40,6 +40,11 @@ pub enum Known {
     /// The Start menu's programs: this user's, and everyone's.
     Programs,
     CommonPrograms,
+    /// The Start menu itself, around its Programs folder: some installers put their shortcuts
+    /// beside that folder, and Windows' Start lists them as well.
+    /// <https://learn.microsoft.com/en-us/windows/win32/shell/knownfolderid>
+    StartMenu,
+    CommonStartMenu,
     /// What is on everyone's desktop.
     PublicDesktop,
     /// Where programs are that only an administrator may put there.
@@ -62,6 +67,8 @@ fn folder_id(k: Known) -> &'static windows::core::GUID {
         Known::Programs => &windows::Win32::UI::Shell::FOLDERID_Programs,
         Known::CommonPrograms => &windows::Win32::UI::Shell::FOLDERID_CommonPrograms,
         Known::PublicDesktop => &windows::Win32::UI::Shell::FOLDERID_PublicDesktop,
+        Known::StartMenu => &windows::Win32::UI::Shell::FOLDERID_StartMenu,
+        Known::CommonStartMenu => &windows::Win32::UI::Shell::FOLDERID_CommonStartMenu,
     }
 }
 
