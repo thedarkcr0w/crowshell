@@ -14,6 +14,7 @@
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-icontextmenu-invokecommand>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shemptyrecyclebinw>
 //! - <https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shqueryrecyclebinw>
+//! - <https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-shgetidlistfromobject>
 
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -23,8 +24,8 @@ use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_SFUIObject, CMF_NORMAL, CMINVOKECOMMANDINFO, FOLDERID_RecycleBinFolder,
     IContextMenu, IEnumShellItems, IShellItem, IShellItem2, KF_FLAG_DEFAULT, PID_DISPLACED_DATE,
     PID_DISPLACED_FROM, PSGUID_DISPLACED, SEE_MASK_FLAG_NO_UI, SHCreateShellItemArrayFromIDLists,
-    SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHEmptyRecycleBinW, SHGetKnownFolderItem,
-    SHParseDisplayName, SHQUERYRBINFO, SHQueryRecycleBinW, SIGDN_DESKTOPABSOLUTEPARSING,
+    SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHEmptyRecycleBinW, SHGetIDListFromObject,
+    SHGetKnownFolderItem, SHQUERYRBINFO, SHQueryRecycleBinW, SIGDN_DESKTOPABSOLUTEPARSING,
     SIGDN_NORMALDISPLAY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL};
@@ -159,17 +160,12 @@ fn invoke(
 ) -> crate::Result<()> {
     debug_assert_eq!(verb.last(), Some(&0));
     let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
-    for p in parsing {
-        let w = crate::wide(p);
-        let mut pidl: *mut ITEMIDLIST = core::ptr::null_mut();
-        // SAFETY: NUL-terminated name; the returned ID list is ours and freed below.
-        if unsafe { SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None) }.is_ok()
-            && !pidl.is_null()
-        {
-            pidls.push(pidl);
-        }
-    }
+    // The items as the Recycle Bin has them: their parsing names are where they lie on the
+    // disk ("C:\$Recycle.Bin\<sid>\$R..."), and parsed again they would be plain files,
+    // whose menu has no "undelete".
+    let found = in_the_bin(parsing, &mut pidls);
     let result = (|| {
+        found?;
         if pidls.is_empty() {
             return Err(crate::Error::empty());
         }
@@ -200,10 +196,40 @@ fn invoke(
         }
     })();
     for p in pidls {
-        // SAFETY: each ID list came from SHParseDisplayName and is freed once.
+        // SAFETY: each ID list came from SHGetIDListFromObject and is freed once.
         unsafe { CoTaskMemFree(Some(p as *const core::ffi::c_void)) };
     }
     result
+}
+
+/// Adds to `pidls` the ID lists, through the Recycle Bin folder, of its items whose parsing
+/// names (as [`list`] gives them) are in `parsing`. The caller frees them.
+fn in_the_bin(parsing: &[String], pidls: &mut Vec<*mut ITEMIDLIST>) -> crate::Result<()> {
+    let wanted: std::collections::HashSet<String> =
+        parsing.iter().map(|p| p.to_lowercase()).collect();
+    // SAFETY: COM is initialized on this thread (documented requirement); every interface is
+    // released on drop; each ID list is CoTaskMemAlloc'd by the shell and handed to the caller.
+    unsafe {
+        let bin: IShellItem =
+            SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)?;
+        let items: IEnumShellItems = bin.BindToHandler(None, &BHID_EnumItems)?;
+        while pidls.len() < wanted.len() {
+            let mut batch: [Option<IShellItem>; 1] = [None];
+            let mut fetched = 0u32;
+            if items.Next(&mut batch, Some(&mut fetched)).is_err() || fetched == 0 {
+                break;
+            }
+            let Some(item) = batch[0].take() else { break };
+            let named = crate::shell::display_name(&item, SIGDN_DESKTOPABSOLUTEPARSING);
+            if named.is_some_and(|n| wanted.contains(&n.to_lowercase()))
+                && let Ok(pidl) = SHGetIDListFromObject(&item)
+                && !pidl.is_null()
+            {
+                pidls.push(pidl);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Puts items back where they were deleted from (Windows asks if a name is taken there).
@@ -244,6 +270,47 @@ pub fn empty_confirmed(owner: Option<crate::Hwnd>) -> crate::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// With `CROWSHELL_TEST_RECYCLE` set: two files of the test's own go to the Recycle Bin;
+    /// one is put back by its "undelete" verb, the other deleted for good by its "delete".
+    /// Found again by the parsing names `list` gives, as Files does.
+    #[test]
+    fn restores_and_deletes_what_it_listed() {
+        if std::env::var_os("CROWSHELL_TEST_RECYCLE").is_none() {
+            return;
+        }
+        let _com = crate::com::init_sta().unwrap();
+        let d = std::env::temp_dir().join(format!("crow-recycle-verbs-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (back, gone) = (d.join("crow back.txt"), d.join("crow gone.txt"));
+        for f in [&back, &gone] {
+            std::fs::write(f, "x").unwrap();
+        }
+        crate::copying::recycle(&[back.clone(), gone.clone()], false).unwrap();
+        assert!(!back.exists() && !gone.exists());
+        // By the folder's name: the temporary folder may be named in 8.3 form ("ADMINI~1"),
+        // which the Recycle Bin writes out whole.
+        let here = d.file_name().unwrap().to_string_lossy().to_lowercase();
+        let parsing = |name: &str| {
+            super::list()
+                .unwrap()
+                .into_iter()
+                .find(|r| {
+                    r.file() == name
+                        && r.from
+                            .as_ref()
+                            .is_some_and(|f| f.to_lowercase().ends_with(&here))
+                })
+                .map(|r| r.parsing)
+        };
+        let gone_parsing = parsing("crow gone.txt").unwrap();
+        super::restore(None, &[parsing("crow back.txt").unwrap()]).unwrap();
+        assert!(back.exists());
+        super::delete_quietly(std::slice::from_ref(&gone_parsing)).unwrap();
+        assert!(!gone.exists() && parsing("crow gone.txt").is_none());
+        assert!(!std::path::Path::new(&gone_parsing).exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// Lists the real Recycle Bin (machine dependent, changes nothing).
     #[test]
     #[ignore]
